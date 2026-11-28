@@ -10,7 +10,7 @@
 
 # ✂️ AI Slice — 直播切片自动剪辑 Agent
 
-> 上传一场 6 小时直播回放，喝杯咖啡的时间，AI 帮你找到 10 个爆款切片、配好标题文案——一键导出 ZIP 切片包就能出片。
+> 选择一场直播回放，AI 帮你找出精彩片段、配好标题文案，审核后可一键导出 ZIP 切片包。
 
 AI Slice 是一个端到端的直播切片工作站。它把 **浏览器端音频提取 → 语音识别 → 大模型内容理解 → 精彩片段定位 → FFmpeg 一键导出** 串成全自动 Pipeline，让新媒体运营从"看 6 小时回放找素材"变成"审核 AI 输出、一键出片"。
 
@@ -20,8 +20,8 @@ AI Slice 是一个端到端的直播切片工作站。它把 **浏览器端音�
 
 | 能力 | 说明 |
 |------|------|
-| **浏览器端音频提取** | FFmpeg.wasm 在浏览器内直接从视频提取音频（16kHz mono MP3），2.5 GB 视频 → ~30 MB 音频，**上传体积缩减 99%** |
-| **智能识别高能片段** | 大模型解读转录文本，按"高能时刻 / 干货知识 / 搞笑互动 / 金句名言 / 带货亮点"五大维度打分筛选 |
+| **浏览器端音频提取** | FFmpeg.wasm 在浏览器内提取 16 kHz 单声道、64 kbps 的 MP3，仅上传音频 |
+| **智能识别高能片段** | 大模型按直播回放、面试录像或课程讲座场景分析转录文本。直播场景涵盖高能时刻、干货知识、搞笑互动、金句名言和带货亮点 |
 | **时间点清单输出** | 每个精彩片段精确到秒的时间区间 + AI 标题文案，复制到剪映中一键裁切 |
 | **浏览器端一键切片** | 基于 FFmpeg.wasm 在浏览器内按 AI 推荐时间段批量裁切视频，打包 ZIP 下载 |
 | **🆕 爆款标题生成** | 一键生成 5 个抖音风格爆款标题（悬念/反常识/情绪化/数字化等多种风格） |
@@ -36,53 +36,81 @@ AI Slice 是一个端到端的直播切片工作站。它把 **浏览器端音�
 ## 🏗️ 系统架构
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                    Frontend (Vite + React 19)                    │
-│  ┌────────────────┐  ┌──────────────┐  ┌──────────────────┐    │
-│  │ FFmpeg.wasm    │  │  任务看板     │  │ 切片时间点清单    │    │
-│  │ 浏览器端提取音频│  │  SSE 实时进度 │  │ 标题·文案·评分   │    │
-│  │ WORKERFS 零拷贝│  │  重命名/删除  │  │ 一键导出操作栏   │    │
-│  └───────┬────────┘  └──────────────┘  └──────────────────┘    │
-│          │ POST /api/upload/audio (~30 MB)                      │
-└──────────┼──────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│                    Frontend (Vite + React 19)                      │
+│  ┌────────────────┐  ┌──────────────┐  ┌──────────────────┐        │
+│  │ FFmpeg.wasm    │  │  任务看板     │  │ 切片时间点清单    │      │
+│  │ 浏览器端提取音频│  │  SSE 实时进度 │  │ 标题·文案·评分   │      │
+│  │ WORKERFS 零拷贝│  │  重命名/删除  │  │ 一键导出操作栏   │       │
+│  └───────┬────────┘  └──────────────┘  └──────────────────┘        │
+│          │ POST /api/upload/audio → POST /api/tasks                │
+└──────────┼─────────────────────────────────────────────────────────┘
            │ /api/*
            ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    Backend (FastAPI)                             │
-│                                                                 │
-│  ┌─────────┐    ┌──────────────────────────────────────────┐   │
-│  │ REST API │───▶│       Background Task Pipeline            │   │
-│  │ + SSE    │    │                                          │   │
-│  │          │    │  音频就绪 → ASR 转录                      │   │
-│  └─────────┘    │  → DeepSeek 大模型分析精彩片段            │   │
-│       │         │  → 输出时间点清单 / FFmpeg 视频切片       │   │
-│       │         └──────────────────────────────────────────┘   │
-│       ▼                                                        │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │           切片导出 (浏览器端 FFmpeg.wasm)                  │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                                 │
-│  ┌──────────┐                           ┌──────────┐          │
-│  │PostgreSQL│                           │ 本地存储  │          │
-│  │ 任务+切片 │                           │ ./storage │          │
-│  └──────────┘                           └──────────┘          │
-└─────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│                后端任务流（FastAPI + PostgreSQL）                  │
+│  FastAPI REST API + SSE                                            │
+│      │ 创建 pending 任务（上传的音频存入 ./storage）               │
+│      ▼                                                             │
+│  PostgreSQL（任务持久化 + pending 任务队列）                       │
+│      │ 轮询领取                                                    │
+│      ▼                                                             │
+│  Task Runner（单 Uvicorn 进程内的数据库轮询调度器）                │
+│      ├─ asyncio Worker 1 → run_video_pipeline(task_id)             │
+│      ├─ asyncio Worker 2 → run_video_pipeline(task_id)             │
+│      └─ … asyncio Worker N → run_video_pipeline(task_id)           │
+│           │ 每个 Worker 独立处理一个任务                           │
+│           ▼                                                        │
+│  ASR 转录 → LLM 分析 → Clip Plans                                  │
+│           │ 保存分析结果                                           │
+│           ▼                                                        │
+│  PostgreSQL（同一数据库，保存任务状态、转录和切片方案）            │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
-### 双模式 Pipeline
+PostgreSQL 同时承担任务持久化和排队职责，当前未使用 ARQ + Redis 作为任务队列。图中的 Worker 均为同一 Python 进程内的 asyncio 协程。
 
-项目支持两种处理模式，根据上传内容自动切换：
+### 音频分析 Pipeline
 
-| 模式 | 触发条件 | 处理流程 | 输出 |
-|------|----------|----------|------|
-| **音频直传**（推荐） | 上传 `.mp3/.wav/.m4a/.ogg` | 跳过视频处理 → ASR 转录 → LLM 分析 | 时间点清单 + 标题文案 |
-| **视频处理** | 上传完整视频文件 | 提取音频 → ASR 转录 → LLM 分析 → FFmpeg 切片 | MP4 视频切片 + 标题文案 |
-
-默认使用**音频直传模式**：前端通过 FFmpeg.wasm 在浏览器内提取音频后上传，无需传输 GB 级视频文件。
+前端通过 FFmpeg.wasm 在浏览器内提取音频后上传，音频接口支持 `.mp3/.wav/.m4a/.ogg`。后端 Pipeline 以音频为输入，依次完成 ASR 转录、LLM 分析和结果持久化，输出时间点清单、标题和推荐文案。
 
 ### 导出方式
 
-分析完成后，点击「✂️ 一键切片」即可在浏览器端通过 FFmpeg.wasm 按 AI 推荐时间段批量裁切，输出 ZIP 包含所有独立 MP4 切片文件。
+分析完成后，点击「✂️ 一键切片」即可在浏览器端通过 FFmpeg.wasm 按 AI 推荐时间段批量裁切，ZIP 包含成功生成的 MP4 文件。
+
+### 后台任务调度与并发处理
+
+1. **任务创建**：前端上传音频后调用 `POST /api/tasks`，FastAPI 将任务写入 PostgreSQL，初始状态为 `pending`。
+2. **Runner 启动与恢复**：FastAPI 启动时调用 `start_task_runner()`，先将上次中断时仍处于处理中的任务重置为 `pending`，再按 `WORKER_CONCURRENCY` 创建 asyncio Worker 协程（默认 10 个，至少 1 个）。
+3. **任务领取**：每个 Worker 调用 `_claim_next_pending_task()`，通过共享的 `asyncio.Lock` 串行完成查询、状态更新和提交。每次领取创建时间最早的 `pending` 任务，并在释放锁前将状态更新为 `downloading`，避免同进程内重复领取。
+4. **任务执行与空闲等待**：领取成功后，Worker 在锁外调用 `run_video_pipeline(task_id)`，独立处理该视频任务。没有待处理任务时，约 1 秒后再次扫描。
+5. **任务完成**：Pipeline 将切片方案写入 PostgreSQL 并更新状态为 `done`。处理异常时尝试记录错误并标记 `failed`。SSE 从数据库读取任务状态、进度和排队信息。
+
+```mermaid
+flowchart TD
+    Create["前端提交任务"] --> Pending["FastAPI 写入 PostgreSQL，状态为 pending"]
+    Startup["FastAPI 启动 start_task_runner()"] --> Reset["将中断任务重置为 pending"]
+    Reset --> Pool["按 WORKER_CONCURRENCY 启动 Worker 协程"]
+    Pending --> Claim
+    Pool --> Claim{"Worker 持锁扫描并领取任务"}
+    Claim -->|无任务| Wait["等待约 1 秒"]
+    Wait --> Claim
+    Claim -->|领取成功| ASR["run_video_pipeline(task_id)：ASR 转录"]
+    ASR --> LLM["LLM 分析生成 Clip Plans"]
+    LLM --> Save["保存切片方案到 PostgreSQL"]
+    Save --> Done["更新状态为 done"]
+    ASR -->|处理异常| Failed["记录错误并尝试标记 failed"]
+    LLM -->|处理异常| Failed
+    Save -->|持久化异常| Failed
+    Done --> Claim
+    Failed --> Claim
+```
+
+- **任务级并发**：多个 Worker 可以同时推进不同视频任务，每个 Worker 同一时间处理一个任务。
+- **Pipeline 内部顺序**：单个视频按 ASR → LLM 分析 → 结果持久化执行。Groq ASR 对长音频逐段串行转录，DeepSeek LLM 对转录文本逐批串行调用。
+- **I/O 与 CPU**：ASR、LLM 和数据库操作以网络 I/O 为主，Worker 在等待 I/O 时可让出事件循环。asyncio 协程本身无法让 CPU 密集型任务获得多核并行能力，长音频分段使用的同步 FFmpeg 调用也会阻塞事件循环。
+
+**适用范围**：当前方案面向单 Uvicorn 进程。`asyncio.Lock` 仅在当前 Python 进程内有效，直接启动多个 Uvicorn Worker 进程无法安全地共享任务领取。若未来采用多进程或多实例部署，需要引入 PostgreSQL 行级锁、原子条件更新或独立消息队列等跨进程任务领取机制。
 
 ---
 
@@ -90,15 +118,15 @@ AI Slice 是一个端到端的直播切片工作站。它把 **浏览器端音�
 
 ### 后端
 - **Web 框架**：FastAPI (async) + Uvicorn
-- **后台任务**：数据库轮询 Runner — 单机进程内串行执行长时间处理任务
+- **后台任务**：数据库轮询 Runner + asyncio Worker 协程池 — 单个 Python 进程内支持多个视频任务并发处理。Runner 定期扫描 PostgreSQL 中的 `pending` 任务，Worker 领取后独立执行 Pipeline。`WORKER_CONCURRENCY` 控制最大并发 Worker 数量，默认 10。
 - **数据库**：PostgreSQL + SQLAlchemy 2.0 (async) + Alembic 迁移
-- **文件存储**：本地文件系统 (`./storage`)，零云服务依赖
+- **文件存储**：本地文件系统 (`./storage`)
 
 
 ### AI Pipeline
-- **语音识别**：Groq Whisper — 云端转录，自动切分长音频
-- **内容分析**：DeepSeek Chat API — 按 6000 Token 分批分析，自动去重合并
-- **视频处理**：FFmpeg — 音频提取 (16kHz mono MP3 64k) + 精确切片 (libx264 重编码 / `-c copy` 快切)
+- **语音识别**：Groq Whisper — 自动切分长音频，逐段串行转录
+- **内容分析**：DeepSeek Chat API — 按约 6000 Token 分批串行分析，自动去重合并
+- **媒体处理**：浏览器端 FFmpeg.wasm 提取音频并导出视频切片，服务端 FFmpeg / ffprobe 用于长音频分段和时长探测
 
 ### 前端
 - **框架**：React 19 + TypeScript 6 + Vite 8
@@ -112,7 +140,7 @@ AI Slice 是一个端到端的直播切片工作站。它把 **浏览器端音�
 ## 📁 项目结构
 
 ```
-ai-slice/
+ai-slice-agent/
 ├── backend/
 │   ├── app/
 │   │   ├── api/                          # REST API 路由
@@ -125,17 +153,17 @@ ai-slice/
 │   │   │   └── schemas.py                #   Pydantic 请求/响应 Schema
 │   │   ├── services/
 │   │   │   ├── analyzer.py               #   DeepSeek LLM 精彩片段分析
-│   │   │   ├── clipper.py                #   FFmpeg 音频提取 + 视频切片
+│   │   │   ├── clipper.py                #   服务端 FFmpeg 音频提取与裁切工具
 │   │   │   ├── editing_guide_generator.py #  🆕 AI 剪辑思路生成器
 │   │   │   ├── ffmpeg_tools.py           #   FFmpeg 工具函数
 │   │   │   ├── task_duration.py           #   视频时长自动补全（惰性 ffprobe）
 │   │   │   ├── task_lifecycle.py          #   任务生命周期管理（重试/清理）
 │   │   │   ├── task_progress.py           #   进度更新工具
-│   │   │   ├── task_runner.py             #   后台任务轮询 Runner
+│   │   │   ├── task_runner.py             #   数据库轮询 Runner + asyncio Worker 协程池
 │   │   │   ├── transcriber.py             #   Groq Whisper 语音转录
 │   │   │   └── viral_title_generator.py   #  🆕 抖音爆款标题生成器
 │   │   ├── workers/
-│   │   │   └── pipeline.py               #   双模式异步处理 Pipeline
+│   │   │   └── pipeline.py               #   音频转录、分析与结果持久化
 │   │   ├── config.py                     #   Pydantic Settings 配置
 │   │   ├── db.py                         #   AsyncEngine + Session
 │   │   ├── migrate.py                    #   数据库迁移辅助
@@ -144,10 +172,8 @@ ai-slice/
 │   ├── tests/                            # 后端测试
 │   ├── pyproject.toml                    # uv 项目配置 + 依赖声明
 │   ├── uv.lock                           # uv 依赖锁定文件
-│   └── .env.example
+│   └── .env.example                      # 环境变量示例
 ├── frontend/
-│   ├── public/
-│   │   └── ffmpeg/                       # FFmpeg.wasm core 文件 (COOP/COEP 同源加载)
 │   └── src/
 │       ├── pages/
 │       │   ├── UploadPage.tsx             #   拖拽上传 + 浏览器端音频提取
@@ -182,6 +208,8 @@ ai-slice/
 │   └── stop_windows.ps1                  #   Windows 停止服务
 ├── docker-compose.yml                    # PostgreSQL 一键启动
 ├── Makefile                              # 常用命令快捷入口
+├── start_windows.bat                     # Windows 一键启动入口
+├── stop_windows.bat                      # Windows 停止入口
 └── README.md
 ```
 
@@ -194,8 +222,8 @@ ai-slice/
 - Docker & Docker Compose
 - Python 3.11+
 - [uv](https://docs.astral.sh/uv/)（Python 包管理器）
-- Node.js 18+
-- FFmpeg (`brew install ffmpeg` / `apt install ffmpeg`)
+- Node.js 20.19+（20.x）或 22.12+
+- FFmpeg / ffprobe（服务端长音频分段或探测时长时使用，`brew install ffmpeg` / `apt install ffmpeg`）
 - DeepSeek API Key（用于 AI 分析）
 - Groq API Key（用于语音转录）
 
@@ -222,7 +250,7 @@ cp .env.example .env
 > 项目使用 [uv](https://docs.astral.sh/uv/) 管理 Python 依赖和虚拟环境。
 
 ```bash
-cd backend
+# 接上一步，在 backend/ 目录执行
 
 # 安装依赖（自动创建 .venv 虚拟环境）
 uv sync
@@ -251,7 +279,7 @@ npm run dev
 # ✅ http://localhost:5173
 ```
 
-Vite 已配置代理，`/api/*` 请求自动转发至 `http://localhost:8000`。
+Vite 已配置代理，`/api/*` 请求自动转发至 `http://localhost:8001`。
 
 > **⚠️ 浏览器安全头**：FFmpeg.wasm 依赖 `SharedArrayBuffer`，需要 `Cross-Origin-Opener-Policy: same-origin` 和 `Cross-Origin-Embedder-Policy: require-corp` 响应头。Vite dev server 已自动注入。
 
@@ -295,7 +323,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1 -ShowWindow
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `POST` | `/api/upload/audio` | 上传浏览器端提取的音频文件 (MP3/WAV/M4A/OGG) |
-| `POST` | `/api/upload/video` | 上传完整视频文件（流式写入，支持 GB 级）|
+| `POST` | `/api/upload/video` | 上传完整视频文件（流式写入，独立于当前音频分析流程） |
 | `POST` | `/api/tasks` | 创建切片任务（后台执行） |
 | `GET` | `/api/tasks` | 任务列表 |
 | `GET` | `/api/tasks/{id}` | 任务详情（含切片时间点清单） |
@@ -303,14 +331,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1 -ShowWindow
 | `POST` | `/api/tasks/{id}/retry` | 重试失败/已完成的任务 |
 | `DELETE` | `/api/tasks/{id}` | 删除任务及关联切片数据 |
 | `GET` | `/api/tasks/{id}/progress` | SSE 实时进度流 |
-| `GET` | `/api/tasks/{id}/clips` | 切片列表（含下载 URL） |
-| `GET` | `/api/clips/{id}/download` | 本地文件下载 |
+| `GET` | `/api/tasks/{id}/clips` | 切片方案列表（仅已有服务端文件的记录提供下载 URL） |
+| `GET` | `/api/clips/{id}/download` | 下载已有的服务端切片文件 |
 | `POST` | `/api/clips/{id}/viral-titles` | 🆕 生成 5 个抖音风格爆款标题 |
 | `POST` | `/api/clips/{id}/editing-guide` | 🆕 生成结构化 AI 剪辑思路 |
 | `GET` | `/api/health` | 健康检查 |
 
 
-启动后端后访问 http://localhost:8000/docs 查看完整 Swagger 文档。
+启动后端后访问 http://localhost:8001/docs 查看完整 Swagger 文档。
 
 ---
 
@@ -319,7 +347,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1 -ShowWindow
 | 变量 | 必填 | 默认值 | 说明 |
 |------|:----:|--------|------|
 | `DATABASE_URL` | | `postgresql+asyncpg://slice:slice_dev@localhost:5432/ai_slice` | PostgreSQL 连接串 |
-| `STORAGE_DIR` | | `./storage` | 本地文件存储目录（上传文件 + 切片输出） |
+| `STORAGE_DIR` | | `./storage` | 服务端本地存储目录（上传文件） |
 | `DEEPSEEK_API_KEY` | ✅ | | DeepSeek API 密钥（内容分析 + 爆款标题 + 剪辑思路） |
 | `DEEPSEEK_BASE_URL` | | `https://api.deepseek.com` | DeepSeek API 地址 |
 | `DEEPSEEK_MODEL` | | `deepseek-chat` | 使用的模型名 |
@@ -327,7 +355,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1 -ShowWindow
 | `GROQ_ASR_MODEL` | | `whisper-large-v3-turbo` | Groq ASR 模型 |
 | `GROQ_ASR_CHUNK_MINUTES` | | `25` | Groq 音频分段分钟数 |
 | `TEMP_DIR` | | `/tmp/ai-slice` | Pipeline 临时文件目录 |
-| `FFMPEG_BIN_DIR` | | | FFmpeg 可执行文件目录（Windows 可指向 `tools/ffmpeg/bin`） |
+| `WORKER_CONCURRENCY` | | `10` | 后台 asyncio Worker 协程池大小，控制同时处理的视频任务数量 |
+| `FFMPEG_BIN_DIR` | | | 服务端 FFmpeg / ffprobe 可执行文件目录（Windows 可指向 `tools/ffmpeg/bin`） |
 
 ---
 
@@ -345,54 +374,34 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1 -ShowWindow
 
 - 点击「✂️ 一键切片」按钮，选择本地视频文件
 - FFmpeg.wasm 按 AI 推荐时间段逐个裁切
-- 所有切片打包为 ZIP 下载，文件按 `序号_标题.mp4` 命名
+- 成功生成的切片打包为 ZIP 下载，文件按 `序号_标题.mp4` 命名
 
 ---
 
 ## ⚡ 性能瓶颈与优化
 
-### Pipeline 各阶段耗时分布（6 小时直播回放基准）
-
-```
-┌──────────────────┬───────────┬────────────────────────────────────────┐
-│ 阶段             │ 典型耗时   │ 瓶颈分析                               │
-├──────────────────┼───────────┼────────────────────────────────────────┤
-│ 浏览器端音频提取  │ 3~8 min   │ FFmpeg.wasm 单线程 WASM，无硬件加速     │
-│ 音频上传         │ 5~30 sec  │ ~30 MB MP3，取决于网络带宽              │
-│ 语音转录 (ASR)   │ 5~40 min  │ ⭐ 最大瓶颈 — 详见下方分析              │
-│ LLM 分析         │ 1~3 min   │ DeepSeek API 多轮调用，受 API 限流影响  │
-│ FFmpeg 切片      │ 1~5 min   │ libx264 重编码，CPU 密集                │
-│ 浏览器端切片      │ 5~60 sec  │ FFmpeg.wasm 客户端裁切                  │
-└──────────────────┴───────────┴────────────────────────────────────────┘
-```
-
 ### 已解决的性能问题
 
 | 问题 | 原因 | 解决方案 |
 |------|------|----------|
-| **浏览器端 OOM** | `fetchFile()` 将整个视频复制到 WASM 内存，2.5 GB 视频需 ~5 GB 内存 | 改用 **WORKERFS** 零拷贝挂载，FFmpeg 按需惰性读取，内存占用降至 ~50 MB |
-| **上传耗时过长** | 原方案直传 GB 级完整视频到服务器 | 浏览器端提取音频后仅上传 **~30 MB MP3**，体积缩减 99% |
+| **浏览器端 OOM** | `fetchFile()` 将整个视频复制到 WASM 内存 | 改用 **WORKERFS** 零拷贝挂载，FFmpeg 按需读取 |
+| **上传耗时过长** | 原方案直传 GB 级完整视频到服务器 | 浏览器端提取音频后仅上传 MP3，上传耗时取决于音频大小和网络带宽 |
 | **长音频转录失败** | 云端 ASR 单文件大小限制 | 自动按配置分钟数切分音频，逐段转录后合并并修正时间偏移 |
 | **SSE 进度丢失** | 多状态源可能不同步 | 进度统一写入 PostgreSQL，SSE 从数据库读取 |
-| **MKV 时间戳偏移** | OBS 分段录制的 MKV 容器 PTS 起始值非零 | Pipeline 自动检测 `video_start_offset` 并修正转录时间戳 |
+| **MKV 时间戳偏移** | OBS 分段录制的 MKV 容器 PTS 起始值非零 | 前端检测并提交 `video_start_offset`，Pipeline 据此修正转录时间戳 |
 
 ### 当前已知瓶颈
 
-#### 1. 语音转录 — Pipeline 的最大瓶颈（占总耗时 60%+）
+#### 1. 语音转录
 
-| 转录方案 | 6h 视频预估耗时 | 制约因素 |
-|----------|----------------|----------|
-| Groq Whisper | 取决于免费额度与网络 | 单文件大小限制 + 分段上传 + API 限流 |
+- Groq Whisper 受单文件大小和 API 额度限制，长音频需要分段上传并逐段转录。
 
 **可优化方向**：
 - 长音频分段后**并发**转录（当前是串行）
-- 考虑 Groq / AssemblyAI 等高速云端 ASR 服务
 
-#### 2. 浏览器端音频提取 — 前端侧最大耗时
+#### 2. 浏览器端音频提取
 
 - FFmpeg.wasm 运行在 **WASM 单线程**，无法利用多核 CPU 或 GPU 硬件编解码
-- 6 小时视频在 M3 Pro 上约需 3-5 分钟（原生 FFmpeg 仅需 30 秒）
-- **约为原生 FFmpeg 性能的 1/6 ~ 1/10**
 
 **可优化方向**：
 - FFmpeg.wasm 多线程版（需 `SharedArrayBuffer`，已具备前提条件）
@@ -400,25 +409,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1 -ShowWindow
 
 #### 3. LLM 分析 — 受限于 API 吞吐
 
-- 6000 Token/批分片，6 小时直播约产生 **8-15 个批次**
-- DeepSeek API 串行调用，每批 5-15 秒
-- 多批次结果需去重合并（时间区间重叠 > 50% 保留高分项）
+- 转录文本按约 6000 Token 分批，批次数量取决于转录文本量
+- DeepSeek API 逐批串行调用，耗时受响应速度和限流影响
+- 多批次结果按场景配置的重叠阈值去重合并，优先保留高分项
 
 **可优化方向**：
 - 批次间**并发**调用（注意 API rate limit）
-- 增大单批 Token 窗口（DeepSeek 支持 64K context）
+- 在所用模型的上下文限制内调整批次大小
 - 先用轻量模型粗筛，再用大模型精选
 
-#### 4. FFmpeg 视频切片 — CPU 密集
+#### 4. 浏览器端视频切片
 
-- Pipeline 模式使用 `libx264 -preset fast -crf 23` 重编码，确保关键帧对齐
-- 导出功能使用 `-c copy` 流拷贝，**无需重编码，速度提升 10x+**
-- 音频直传模式下 Pipeline **完全跳过**此阶段（推荐使用）
-
-**可优化方向**：
-- Pipeline 模式也切换为 `-c copy`（牺牲精度换速度，可能出现开头黑帧）
-- 多切片**并行** FFmpeg 进程
-- 硬件加速编码（`h264_videotoolbox` macOS / `h264_nvenc` NVIDIA）
+- 浏览器端 FFmpeg.wasm 逐个使用 `-c copy` 流拷贝裁切并打包 ZIP，耗时取决于切片数量、输出长度和客户端资源。
 
 ---
 
