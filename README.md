@@ -110,7 +110,7 @@ docker compose up -d postgres
 
 **2. 配置并启动后端**
 
-在 `backend` 目录将 `.env.example` 复制为 `.env`，为登录设置至少 32 字节的 `AUTH_SECRET`。默认数据库配置与 Compose 一致。火山引擎模式使用 `MODEL_PROVIDER=ark`。方舟文字和配图需要 `ARK_API_KEY`，可以用 `ARK_IMAGE_API_KEY` 为图片配置单独的密钥。也可通过 `ARK_SHARED_ENV_FILE` 引用本机已有的 `LLM_API_KEY` 和 `IMAGE_API_KEY`。视频转录使用豆包语音服务，需要 `VOLC_ASR_API_KEY`。服务端 FFmpeg / ffprobe 可放入 PATH 或通过 `FFMPEG_BIN_DIR` 配置。
+在 `backend` 目录将 `.env.example` 复制为 `.env`，为登录设置至少 32 字节的 `AUTH_SECRET`。默认数据库配置与 Compose 一致。火山引擎模式使用 `MODEL_PROVIDER=ark`。方舟文字和配图需要 `ARK_API_KEY`，可以用 `ARK_IMAGE_API_KEY` 为图片配置单独的密钥。也可通过 `ARK_SHARED_ENV_FILE` 引用本机已有的 `LLM_API_KEY` 和 `IMAGE_API_KEY`。视频转录使用豆包语音服务，需要 `VOLC_ASR_API_KEY`。服务端 FFmpeg / ffprobe 可放入 PATH 或通过 `FFMPEG_BIN_DIR` 配置。Windows 可从 [FFmpeg 下载页](https://ffmpeg.org/download.html#build-windows) 获取构建，解压后将包含两个可执行文件的 `bin` 目录加入 PATH。
 
 ```sh
 cd backend
@@ -144,4 +144,3 @@ npm run dev
 | [任务调度器](backend/app/services/task_runner.py) | PostgreSQL 轮询、并发领取和中断恢复 |
 | [项目概览](docs/overview.md) · [后端架构](docs/architecture.md) · [前端设计](docs/frontend-design.md) | 整体设计、页面、接口与模块边界 |
 | [视频裁切](docs/video-workflow.md) · [图文工作清单](docs/content-workflow.md) · [素材中心](docs/asset-center.md) | 三条链路的接入方案与验收 |
-| [端到端数据流转](端到端数据流转.md) · [架构解读](项目架构解读.md) | 视频切片基线的模块职责和处理流程 |
