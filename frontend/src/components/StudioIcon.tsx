@@ -1,0 +1,20 @@
+const paths = {
+  studio: 'M4 4h16v16H4zM4 10h16m-6 0v10',
+  video: 'M15 10l5-3v10l-5-3M4 6h11v12H4z',
+  assets: 'M3 7h18v13H3zM3 7l2-3h6l2 3M8 15l3-3 2 2 2-2 3 3',
+  article: 'M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6',
+  upload: 'M12 16V4m-4 4 4-4 4 4M5 16v4h14v-4',
+  plus: 'M12 5v14M5 12h14',
+  back: 'm11 6-6 6 6 6m-6-6h14',
+  check: 'm5 12 4 4L19 6',
+  download: 'M12 4v12m-4-4 4 4 4-4M5 16v4h14v-4',
+} as const;
+
+export default function StudioIcon({ name }: { name: keyof typeof paths }) {
+  return (
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" focusable="false">
+      <path d={paths[name]} />
+    </svg>
+  );
+}

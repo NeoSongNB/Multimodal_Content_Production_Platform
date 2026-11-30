@@ -71,10 +71,11 @@ class EditingGuideGenerator:
 
     def __init__(self):
         self.client = AsyncOpenAI(
-            api_key=settings.deepseek_api_key,
-            base_url=settings.deepseek_base_url,
+            api_key=settings.text_api_key,
+            base_url=settings.text_base_url,
+            max_retries=0 if settings.model_provider == "ark" else 2,
         )
-        self.model = settings.deepseek_model
+        self.model = settings.text_model
 
     async def generate(self, clip_context: dict) -> dict:
         """
@@ -106,6 +107,7 @@ class EditingGuideGenerator:
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.5,
+                **settings.text_options,
                 timeout=45,
             )
 

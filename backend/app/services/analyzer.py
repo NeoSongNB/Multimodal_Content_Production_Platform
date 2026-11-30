@@ -2,6 +2,7 @@
 
 import json
 import logging
+from math import isfinite
 import re
 from dataclasses import dataclass, field
 
@@ -61,6 +62,7 @@ _LIVESTREAM_PROMPT = """你是一个直播切片剪辑专家。分析以下直�
     "title": "切片标题（吸引眼球）",
     "start_time": 510.2,
     "end_time": 604.7,
+    "tags": ["片段主题"],
     "duration": 94.5,
     "type": "高能时刻",
     "summary": "内容概要",
@@ -105,6 +107,7 @@ _INTERVIEW_PROMPT = """你是一个面试视频剪辑专家。分析以下面试
     "title": "问题主题（如：项目经验：电商系统的架构演进）",
     "start_time": 510.2,
     "end_time": 804.7,
+    "tags": ["片段主题"],
     "duration": 294.5,
     "type": "完整问答",
     "summary": "面试官问了什么 + 候选人如何回答的摘要",
@@ -145,6 +148,7 @@ _LECTURE_PROMPT = """你是一个课程视频剪辑专家。分析以下课程/�
     "title": "知识点主题",
     "start_time": 510.2,
     "end_time": 1004.7,
+    "tags": ["片段主题"],
     "duration": 494.5,
     "type": "独立知识点",
     "summary": "内容概要",
@@ -202,10 +206,11 @@ class ClipAnalyzer:
 
     def __init__(self, scene_mode: str | None = None):
         self.client = AsyncOpenAI(
-            api_key=settings.deepseek_api_key,
-            base_url=settings.deepseek_base_url,
+            api_key=settings.text_api_key,
+            base_url=settings.text_base_url,
+            max_retries=0 if settings.model_provider == "ark" else 2,
         )
-        self.model = settings.deepseek_model
+        self.model = settings.text_model
         self.scene = get_scene_config(scene_mode)
         logger.info(f"ClipAnalyzer initialized with scene '{self.scene.name}' ({self.scene.label})")
 
@@ -229,10 +234,24 @@ class ClipAnalyzer:
 
             # 更新 clip_id
             for clip in batch_clips:
+                if not isinstance(clip, dict):
+                    continue
+                times = (clip.get("start_time"), clip.get("end_time"))
+                if any(type(value) not in (int, float) or not isfinite(value) for value in times):
+                    continue
+                score = clip.get("virality_score")
+                clip["virality_score"] = min(10, max(0, int(score))) if type(score) in (int, float) and isfinite(score) else 5
+                for field, limit in (("title", 200), ("summary", 10000), ("type", 50), ("suggested_caption", 10000)):
+                    value = clip.get(field)
+                    clip[field] = value.strip()[:limit] if isinstance(value, str) else ""
+                clip["title"] = clip["title"] or f"切片 {clip_id_counter}"
+                tags = clip.get("tags")
+                clip["tags"] = list(dict.fromkeys(
+                    tag.strip()[:60] for tag in tags if isinstance(tag, str) and tag.strip()
+                ))[:30] if isinstance(tags, list) else []
                 clip["clip_id"] = clip_id_counter
                 clip_id_counter += 1
-
-            all_clips.extend(batch_clips)
+                all_clips.append(clip)
 
         if failed_batches:
             logger.warning(
@@ -266,11 +285,12 @@ class ClipAnalyzer:
         prompt = self.scene.prompt_template.format(transcript=formatted)
         time_range = f"{batch[0]['start']:.0f}s ~ {batch[-1]['end']:.0f}s"
 
-        for attempt in range(1, self.MAX_RETRIES + 1):
+        max_attempts = 1 if settings.model_provider == "ark" else self.MAX_RETRIES
+        for attempt in range(1, max_attempts + 1):
             try:
                 logger.info(
                     f"Analyzing batch {batch_idx + 1}/{total_batches} "
-                    f"(attempt {attempt}/{self.MAX_RETRIES}, "
+                    f"(attempt {attempt}/{max_attempts}, "
                     f"segments={len(batch)}, range={time_range})"
                 )
 
@@ -279,20 +299,22 @@ class ClipAnalyzer:
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.3,
                     timeout=120,
+                    **settings.text_options,
                 )
 
                 content = response.choices[0].message.content
                 if not content or not content.strip():
                     logger.warning(
                         f"Batch {batch_idx + 1} attempt {attempt}: "
-                        f"LLM returned empty content, retrying..."
+                        "LLM returned empty content"
                     )
-                    await asyncio.sleep(2 * attempt)
+                    if attempt < max_attempts:
+                        await asyncio.sleep(2 * attempt)
                     continue
 
                 logger.info(
                     f"Batch {batch_idx + 1} raw response length: "
-                    f"{len(content)} chars, first 200: {content[:200]}"
+                    f"{len(content)} chars"
                 )
 
                 clips = self._parse_response(content)
@@ -305,23 +327,24 @@ class ClipAnalyzer:
                 else:
                     logger.warning(
                         f"Batch {batch_idx + 1} attempt {attempt}: "
-                        f"parsed 0 clips from non-empty response, retrying..."
+                        "parsed 0 clips from non-empty response"
                     )
-                    await asyncio.sleep(2 * attempt)
+                    if attempt < max_attempts:
+                        await asyncio.sleep(2 * attempt)
                     continue
 
             except Exception as e:
                 logger.error(
                     f"Batch {batch_idx + 1} attempt {attempt} failed: "
-                    f"{type(e).__name__}: {e}"
+                    f"{type(e).__name__}"
                 )
-                if attempt < self.MAX_RETRIES:
+                if attempt < max_attempts:
                     await asyncio.sleep(3 * attempt)
                 continue
 
         logger.error(
             f"Batch {batch_idx + 1} PERMANENTLY FAILED after "
-            f"{self.MAX_RETRIES} attempts"
+            f"{max_attempts} attempts"
         )
         return None
 

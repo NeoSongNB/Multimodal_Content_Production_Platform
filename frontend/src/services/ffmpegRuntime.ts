@@ -1,6 +1,4 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
-import bundledCoreScriptUrl from '@ffmpeg/core?url';
-import bundledCoreWasmUrl from '@ffmpeg/core/wasm?url';
 
 interface FFmpegLoadOptions {
   signal?: AbortSignal;
@@ -51,7 +49,12 @@ interface FFmpegCoreCandidate {
   wasmUrl: string;
 }
 
-const ffmpegCoreCandidates: FFmpegCoreCandidate[] = [
+async function getCoreCandidates(): Promise<FFmpegCoreCandidate[]> {
+  const [{ default: bundledCoreScriptUrl }, { default: bundledCoreWasmUrl }] = await Promise.all([
+    import('@ffmpeg/core?url'),
+    import('@ffmpeg/core/wasm?url'),
+  ]);
+  return [
   {
     label: 'bundled @ffmpeg/core asset',
     scriptUrl: bundledCoreScriptUrl,
@@ -63,6 +66,7 @@ const ffmpegCoreCandidates: FFmpegCoreCandidate[] = [
     wasmUrl: FALLBACK_CORE_WASM_URL,
   },
 ];
+}
 
 async function createBlobUrlWithValidation(
   assetUrl: string,
@@ -93,7 +97,7 @@ async function createBlobUrlWithValidation(
 async function resolveDefaultCoreUrls(): Promise<FFmpegCoreUrls> {
   let lastError: unknown;
 
-  for (const candidate of ffmpegCoreCandidates) {
+  for (const candidate of await getCoreCandidates()) {
     try {
       const coreURL = await createBlobUrlWithValidation(candidate.scriptUrl, 'text/javascript');
       const wasmURL = await createBlobUrlWithValidation(candidate.wasmUrl, 'application/wasm');

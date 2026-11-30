@@ -1,197 +1,192 @@
-"""任务管理接口：创建、列表、详情、SSE 进度"""
+"""Owner-scoped video tasks and progress streaming."""
 
 import asyncio
 import json
-import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
-from app.config import settings
-from app.db import async_session
-from app.db import get_db
-from app.models import Task, TaskCreate, TaskListItem, TaskRename, TaskResponse
-from app.services.task_duration import hydrate_missing_task_durations
-from app.services.task_lifecycle import (
-    cleanup_task_outputs,
-    cleanup_task_storage,
-    reset_task_for_retry,
-)
-from app.services.task_progress import get_queue_position
+from app.api.auth import current_owner
+from app.api.upload import owned_upload, utcnow
+from app.db import async_session, get_db
+from app.models.database import AudioUpload, Task
+from app.models.schemas import TaskListItem, TaskResponse
 
-router = APIRouter(prefix="/api/tasks", tags=["tasks"])
-logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/v1/video-tasks", tags=["video-tasks"])
+ACTIVE = {"pending", "processing", "transcribing", "analyzing", "saving_results"}
+TERMINAL = {"completed", "failed"}
+STATUS_ALIASES = {"downloading": "processing", "uploading": "saving_results", "done": "completed", "clipping": "processing"}
 
 
-@router.post("", response_model=TaskResponse)
-async def create_task(
-    data: TaskCreate,
-    db: AsyncSession = Depends(get_db),
-):
-    """创建处理任务；后台 runner 会扫描 pending 任务并执行。"""
-    task = Task(
-        source_path=data.video_path,
-        video_filename=data.video_filename,
-        video_start_offset=data.video_start_offset,
-        video_duration=data.video_duration,
-        scene_mode=data.scene_mode,
+class VideoTaskCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    audio_upload_id: UUID
+    video_filename: str = Field(min_length=1, max_length=500)
+    video_duration: float = Field(gt=0, allow_inf_nan=False)
+    video_start_offset: float = Field(default=0, allow_inf_nan=False)
+    scene_mode: Literal["livestream", "interview", "lecture"] = "livestream"
+
+
+class VideoTaskRename(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    video_filename: str = Field(min_length=1, max_length=500)
+
+
+def task_query(task_id: UUID, owner: UUID):
+    return select(Task).where(Task.id == task_id, Task.owner_id == owner, Task.deleted_at.is_(None))
+
+
+async def owned_task(db, task_id: UUID, owner: UUID, *, lock=False, clips=False):
+    query = task_query(task_id, owner)
+    if clips:
+        query = query.options(selectinload(Task.clips))
+    task = await db.scalar(query.with_for_update() if lock else query)
+    if task is None:
+        raise HTTPException(404, "任务不存在")
+    return task
+
+
+def public_status(status: str) -> str:
+    return STATUS_ALIASES.get(status, status)
+
+
+def task_detail(task):
+    response = TaskResponse.model_validate(task)
+    response.status = public_status(response.status)
+    return response
+
+
+def task_created(task):
+    return {
+        "task_id": task.id, "status": public_status(task.status),
+        "progress": task.progress, "progress_message": task.progress_message,
+    }
+
+
+@router.post("", status_code=201)
+async def create_task(data: VideoTaskCreate, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    upload = await owned_upload(db, data.audio_upload_id, owner, lock=True)
+    existing = await db.scalar(
+        select(Task).where(Task.audio_upload_id == upload.id, Task.deleted_at.is_(None))
     )
+    supplied = data.model_dump(exclude={"audio_upload_id"})
+    if existing is not None:
+        if any(getattr(existing, field) != value for field, value in supplied.items()):
+            raise HTTPException(409, "音频已关联任务，请重新上传以创建新任务")
+        return task_created(existing)
+    if upload.expires_at <= utcnow() or not Path(upload.storage_path).is_file():
+        raise HTTPException(409, "音频已过期或不可用，请重新上传")
+    task = Task(owner_id=owner, audio_upload_id=upload.id, source_path=upload.storage_path, **supplied)
     db.add(task)
     await db.commit()
-    await db.refresh(task)
+    return task_created(task)
 
-    # 新建任务不会有 clips，手动构建避免异步懒加载
-    return TaskResponse(
-        id=task.id,
-        status=task.status.value if hasattr(task.status, 'value') else task.status,
-        video_filename=task.video_filename,
-        video_duration=task.video_duration,
-        progress=task.progress,
-        progress_message=task.progress_message,
-        error_message=task.error_message,
-        created_at=task.created_at,
-        updated_at=task.updated_at,
-        clips=[],
+
+@router.get("")
+async def list_tasks(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    owner: UUID = Depends(current_owner), db=Depends(get_db),
+):
+    scope = (Task.owner_id == owner, Task.deleted_at.is_(None))
+    total = await db.scalar(select(func.count()).select_from(Task).where(*scope))
+    rows = await db.scalars(
+        select(Task).where(*scope).order_by(Task.created_at.desc(), Task.id.desc())
+        .offset((page - 1) * page_size).limit(page_size)
     )
-
-
-@router.get("", response_model=list[TaskListItem])
-async def list_tasks(db: AsyncSession = Depends(get_db)):
-    """获取所有任务列表"""
-    result = await db.execute(
-        select(Task).order_by(Task.created_at.desc())
-    )
-    tasks = result.scalars().all()
-
-    updated = await hydrate_missing_task_durations(tasks)
-    if updated:
-        await db.commit()
-
-    return [TaskListItem.model_validate(t) for t in tasks]
+    items = [TaskListItem.model_validate(row) for row in rows]
+    for item in items:
+        item.status = public_status(item.status)
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 @router.get("/{task_id}", response_model=TaskResponse)
-async def get_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    """获取任务详情（含切片列表，切片带本地下载 URL）"""
-    result = await db.execute(
-        select(Task).options(selectinload(Task.clips)).where(Task.id == task_id)
-    )
-    task = result.scalar_one_or_none()
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
+async def get_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    return task_detail(await owned_task(db, task_id, owner, clips=True))
 
-    task_resp = TaskResponse.model_validate(task)
-    # 为每个 clip 填充下载 URL（指向本地文件服务 API）
-    for clip_resp in task_resp.clips:
-        if clip_resp.file_key:
-            clip_resp.download_url = f"/api/clips/{clip_resp.id}/download"
-    return task_resp
 
+@router.get("/{task_id}/transcript")
+async def get_transcript(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    task = await owned_task(db, task_id, owner)
+    return {"task_id": task.id, "segments": task.transcript_json or []}
+
+
+@router.patch("/{task_id}", response_model=TaskResponse)
+async def rename_task(task_id: UUID, data: VideoTaskRename, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    task = await owned_task(db, task_id, owner, lock=True, clips=True)
+    task.video_filename = data.video_filename
+    await db.commit()
+    return task_detail(task)
 
 
 @router.post("/{task_id}/retry", response_model=TaskResponse)
-async def retry_task(
-    task_id: UUID,
-    db: AsyncSession = Depends(get_db),
-):
-    """重试失败的任务（重置为 pending，等待后台 runner 执行）"""
-    result = await db.execute(
-        select(Task).options(selectinload(Task.clips)).where(Task.id == task_id)
-    )
-    task = result.scalar_one_or_none()
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    if task.status not in ("pending", "failed", "done"):
-        raise HTTPException(status_code=400, detail="只能重试等待中、失败或已完成的任务")
+async def retry_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    from app.services.task_lifecycle import reset_task_for_retry
 
-    # 重置任务状态并清理旧切片结果，避免重试后重复记录
+    task = await owned_task(db, task_id, owner, lock=True, clips=True)
+    if public_status(task.status) != "failed":
+        raise HTTPException(409, "只能重试失败的任务")
+    upload = await db.get(AudioUpload, task.audio_upload_id) if task.audio_upload_id else None
+    if upload is None or not Path(upload.storage_path).is_file():
+        raise HTTPException(409, "音频不可用，请重新上传并创建任务")
     reset_task_for_retry(task)
-    try:
-        cleanup_task_outputs(task, settings.storage_dir)
-    except Exception:
-        logger.exception("清理任务旧切片输出失败: %s", task_id)
+    task.transcript_json = None
     await db.commit()
-
-    return TaskResponse.model_validate(task)
-
-
-@router.patch("/{task_id}/rename", response_model=TaskResponse)
-async def rename_task(task_id: UUID, data: TaskRename, db: AsyncSession = Depends(get_db)):
-    """重命名任务名称（标题）"""
-    result = await db.execute(
-        select(Task).options(selectinload(Task.clips)).where(Task.id == task_id)
-    )
-    task = result.scalar_one_or_none()
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    
-    task.video_filename = data.video_filename
-    await db.commit()
-    await db.refresh(task)
-    
-    return TaskResponse.model_validate(task)
+    return task_detail(task)
 
 
 @router.delete("/{task_id}")
-async def delete_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    """删除任务及关联的切片数据"""
-    result = await db.execute(
-        select(Task).options(selectinload(Task.clips)).where(Task.id == task_id)
-    )
-    task = result.scalar_one_or_none()
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-
-    try:
-        cleanup_task_storage(task, settings.storage_dir)
-    except Exception:
-        logger.exception("清理任务本地存储失败: %s", task_id)
-
-    await db.delete(task)
+async def delete_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    task = await owned_task(db, task_id, owner, lock=True)
+    task.deleted_at = utcnow()
     await db.commit()
-    return {"message": "任务删除成功", "id": str(task_id)}
+    return {"message": "任务删除成功", "id": str(task.id)}
 
 
-@router.get("/{task_id}/progress")
-async def task_progress_sse(task_id: UUID):
-    """SSE 实时进度推送：从数据库读取后台任务写入的进度。"""
+@router.get("/{task_id}/events")
+async def task_progress_sse(task_id: UUID, request: Request, owner: UUID = Depends(current_owner)):
+    async with async_session() as db:
+        await owned_task(db, task_id, owner)
 
     async def event_stream():
-        while True:
+        previous = None
+        heartbeat = asyncio.get_running_loop().time()
+        while not await request.is_disconnected():
             async with async_session() as db:
-                result = await db.execute(select(Task).where(Task.id == task_id))
-                task = result.scalar_one_or_none()
-
-                if task:
-                    status = (
-                        task.status.value if hasattr(task.status, "value") else task.status
-                    )
-                    queue_position = await get_queue_position(
-                        db, status, task.created_at
-                    )
-                    event = {
-                        "progress": task.progress,
-                        "message": task.progress_message or "",
-                        "status": status,
-                        "queue_position": queue_position,
-                    }
-                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-
-                    # 任务完成或失败时结束 SSE
-                    if event["status"] in ("done", "failed"):
-                        break
-
+                task = await db.scalar(task_query(task_id, owner))
+                if task is None:
+                    return
+                status = public_status(task.status)
+                queue_position = None
+                if status == "pending":
+                    queue_position = await db.scalar(select(func.count()).select_from(Task).where(
+                        Task.status == "pending", Task.owner_id == owner, Task.deleted_at.is_(None),
+                        Task.created_at < task.created_at,
+                    ))
+                snapshot = {
+                    "task_id": str(task.id), "status": status, "progress": task.progress,
+                    "message": task.progress_message, "queue_position": queue_position,
+                    "updated_at": task.updated_at.replace(tzinfo=timezone.utc).isoformat(),
+                }
+            if snapshot != previous:
+                event = status if status in TERMINAL else "progress"
+                yield f"event: {event}\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                previous = snapshot
+                heartbeat = asyncio.get_running_loop().time()
+            if status in TERMINAL:
+                return
+            if asyncio.get_running_loop().time() - heartbeat >= 15:
+                updated = datetime.now(timezone.utc).isoformat()
+                yield f'event: heartbeat\ndata: {{"updated_at":"{updated}"}}\n\n'
+                heartbeat = asyncio.get_running_loop().time()
             await asyncio.sleep(1)
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        },
-    )
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+    })

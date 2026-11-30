@@ -3,6 +3,7 @@ import { zipSync } from 'fflate';
 
 import {
   buildLocalClipSpecs,
+  buildClipArchiveName,
   type LocalClipExportFailure,
 } from '../utils/localClipExport';
 import {
@@ -31,14 +32,19 @@ interface ExportVideoClipsLocallyOptions {
     end_time: number;
   }>;
   videoStartOffset?: number;
+  archiveName: string;
+  expectedDuration?: number | null;
   onProgress?: (progress: LocalClipExportProgress) => void;
   signal?: AbortSignal;
+  includeClipFiles?: boolean;
 }
 
 interface LocalClipExportResult {
-  blob: Blob;
+  blob: Blob | null;
+  filename: string;
   succeeded: number;
   failed: LocalClipExportFailure[];
+  files: { clipIndex: number; filename: string; blob: Blob }[];
 }
 
 const clipExporterRuntime = createSharedFFmpegRuntime<FFmpeg>();
@@ -47,8 +53,11 @@ export async function exportVideoClipsLocally({
   videoFile,
   clips,
   videoStartOffset = 0,
+  archiveName,
+  expectedDuration,
   onProgress,
   signal,
+  includeClipFiles = false,
 }: ExportVideoClipsLocallyOptions): Promise<LocalClipExportResult> {
   const ffmpeg = await clipExporterRuntime.getFFmpeg({
     onLoadProgress: (message) => {
@@ -66,6 +75,7 @@ export async function exportVideoClipsLocally({
   const clipSpecs = buildLocalClipSpecs(clips, videoStartOffset);
   const failed: LocalClipExportFailure[] = [];
   const archiveEntries: Record<string, Uint8Array> = {};
+  const files: LocalClipExportResult['files'] = [];
   const inputDir = '/input';
   const outputDir = '/output';
   let aborted = false;
@@ -90,6 +100,23 @@ export async function exportVideoClipsLocally({
     await ensureDir(ffmpeg, outputDir);
     const inputPath = await mountWorkerFile(ffmpeg, videoFile, inputDir);
 
+    if (expectedDuration) {
+      let actualDuration: number | undefined;
+      const onLog = ({ message }: { message: string }) => {
+        const time = message.match(/Duration:\s+(\d+):(\d+):([\d.]+)/);
+        if (time) actualDuration = Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3]);
+      };
+      ffmpeg.on('log', onLog);
+      try {
+        await ffmpeg.exec(['-i', inputPath, '-t', '0.01', '-f', 'null', '-'], -1, { signal });
+      } finally {
+        ffmpeg.off('log', onLog);
+      }
+      if (actualDuration !== undefined && Math.abs(actualDuration - expectedDuration) > 2) {
+        throw new Error('所选视频时长与原任务不一致，请重新选择原视频');
+      }
+    }
+
     for (const [index, clip] of clipSpecs.entries()) {
       throwIfAborted(signal);
 
@@ -111,10 +138,11 @@ export async function exportVideoClipsLocally({
             inputPath,
             '-t',
             clip.duration.toFixed(3),
-            '-c',
-            'copy',
-            '-avoid_negative_ts',
-            'make_zero',
+            '-c:v', 'libx264',
+            '-preset', 'ultrafast',
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac',
+            '-movflags', '+faststart',
             '-y',
             outputPath,
           ],
@@ -127,7 +155,16 @@ export async function exportVideoClipsLocally({
         }
 
         const fileData = await ffmpeg.readFile(outputPath, 'binary', { signal });
-        archiveEntries[clip.outputName] = new Uint8Array(fileData as Uint8Array);
+        if (typeof fileData === 'string' || fileData.length === 0) {
+          throw new Error('导出结果为空');
+        }
+        const bytes = new Uint8Array(fileData);
+        if (includeClipFiles) {
+          files.push({ clipIndex: clip.clipIndex, filename: clip.outputName,
+            blob: new Blob([bytes.buffer], { type: 'video/mp4' }) });
+        } else {
+          archiveEntries[clip.outputName] = bytes;
+        }
         await ffmpeg.deleteFile(outputPath);
       } catch (error) {
         if (signal?.aborted) {
@@ -142,30 +179,33 @@ export async function exportVideoClipsLocally({
       }
     }
 
-    if (Object.keys(archiveEntries).length === 0) {
+    const succeeded = includeClipFiles ? files.length : Object.keys(archiveEntries).length;
+    if (succeeded === 0) {
       throw new Error('所有片段导出失败，未生成可下载文件');
     }
 
-    onProgress?.({
-      stage: 'zipping',
-      currentClip: clipSpecs.length,
-      totalClips: clipSpecs.length,
-      message: '正在打包 ZIP',
-    });
+    const singleFile = clipSpecs.length === 1;
+    if (!includeClipFiles && !singleFile) {
+      onProgress?.({
+        stage: 'zipping',
+        currentClip: clipSpecs.length,
+        totalClips: clipSpecs.length,
+        message: '正在打包 ZIP',
+      });
+    }
 
-    const zipBytes = zipSync(archiveEntries);
-    const zipBuffer = new Uint8Array(zipBytes);
+    const filename = singleFile ? clipSpecs[0].outputName : buildClipArchiveName(archiveName);
+    const bytes = includeClipFiles ? null : new Uint8Array(singleFile ? archiveEntries[filename] : zipSync(archiveEntries));
     const result = {
-      blob: new Blob([zipBuffer.buffer], { type: 'application/zip' }),
-      succeeded: Object.keys(archiveEntries).length,
-      failed,
+      blob: bytes ? new Blob([bytes.buffer], { type: singleFile ? 'video/mp4' : 'application/zip' }) : null,
+      filename, succeeded, failed, files,
     };
 
     onProgress?.({
       stage: 'done',
       currentClip: clipSpecs.length,
       totalClips: clipSpecs.length,
-      message: '准备下载',
+      message: includeClipFiles ? '准备上传成品' : '准备下载',
     });
 
     return result;

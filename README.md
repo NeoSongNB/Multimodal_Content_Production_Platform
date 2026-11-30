@@ -11,9 +11,10 @@
 | 模块 | 进度 | 交付结果 |
 | --- | --- | --- |
 | 视频裁切 | **main 已提供切片工作台** | 时间戳转录、片段方案、标题文案、浏览器本地裁切并下载 ZIP |
-| 视频链路升级 | **本地开发中** | JWT 登录、用户隔离、上传 ID、片段编辑与勾选、单片 MP4 下载 |
-| 图文生产 | **已完成链路设计** | 经两轮人工审核的选题和文章、并行生成的配图 |
-| 素材中心与 RAG | **规划接入** | 授权素材归档、可追溯的文档检索与创作上下文 |
+| 视频链路升级 | **已接入** | JWT 登录、用户隔离、上传 ID、片段编辑与勾选、单片 MP4 下载 |
+| 图文生产 | **已接入** | 选题和文章审核、SSE 流式写作、配图自动归档及失败项重试 |
+| 素材中心 | **已接入** | 浏览器按需归档 MP4、手动上传、检索、预览下载、来源追溯、标签目录和回收站 |
+| RAG | **规划接入** | 带来源的文档检索与创作上下文 |
 
 ## 视频裁切
 
@@ -26,8 +27,8 @@ flowchart TD
         Review["查看片段方案"] --> Export["用本地原视频裁切并下载"]
     end
     subgraph Server["服务端 · FastAPI + PostgreSQL"]
-        Task["上传音频并创建任务"] --> ASR["Groq Whisper 转录"]
-        ASR --> LLM["DeepSeek 分析时间戳文本"]
+        Task["上传音频并创建任务"] --> ASR["语音识别与时间戳转录"]
+        ASR --> LLM["大模型分析时间戳文本"]
         LLM --> Plans["保存片段方案"]
     end
     Audio --> Task
@@ -37,7 +38,7 @@ flowchart TD
 
 1. **抽音频。** 浏览器用 FFmpeg.wasm 将本地文件挂载到 WORKERFS，提取 16 kHz、单声道 MP3。工作台上传音频作为分析输入。
 2. **排队执行。** FastAPI 保存音频并把任务写入 PostgreSQL。进程内的 asyncio Worker 领取最早的待处理任务，同时推进不同视频。
-3. **分析片段。** Groq Whisper 返回带时间戳的转录结果。DeepSeek 根据直播、面试或课程等场景分批分析，合并重复片段，产出起止时间、标题、文案和推荐评分。
+3. **分析片段。** 豆包语音或 Groq Whisper 返回带时间戳的转录结果。文字模型根据直播、面试或课程等场景分批分析，合并重复片段，产出起止时间、标题、文案和推荐评分。
 4. **查看结果。** 前端通过 SSE 订阅进度。任务完成后展示 Clip Plans，可为片段补充候选标题或剪辑建议。Clip Plan 保存时间区间和文案等元数据。
 5. **导出成片。** 用户重新选择本地原视频。公开版通过 FFmpeg.wasm 裁切并下载 ZIP，ZIP 内含 MP4。本地升级版将按所选片段导出，单段直接下载 MP4，多段打包 ZIP。
 
@@ -54,7 +55,7 @@ flowchart TD
 
 ## 图文生产
 
-图文链路计划复用 Project 2 的 LangGraph 工作流。用户只填选题方向即可开始，也可以引用有权访问的视频任务、Clip 或参考素材，复用标题、摘要、时间范围等文本信息。Clip Plans 生成后即可引用。
+图文链路复用 Project 2 的 LangGraph 工作流。用户只填选题方向即可开始，也可以引用有权访问的视频任务、Clip 或参考素材，复用标题、摘要、时间范围等文本信息。Clip Plans 生成后即可引用。
 
 ```mermaid
 flowchart TD
@@ -80,8 +81,8 @@ flowchart TD
 
 ## 素材中心与 RAG
 
-- **素材归档。** 计划用 TOS 保存配图、用户主动上传的成品视频和参考文档。PostgreSQL 保存所有者、对象键、标签和来源关系，可追溯到视频任务、Clip 或文章版本。分析用音频存放在服务端本地，原视频和浏览器导出的成片默认保存在用户设备。
-- **知识检索。** 用户选择要索引的文档后，后台解析、清洗、分块并生成向量，由 PostgreSQL + pgvector 保存。图文工作流可按次启用 RAG，在生成选题和写作前按用户权限召回 Top-K 片段，带来源注入上下文。无结果时根据输入和可用素材继续生产。
+- **素材归档。** 私有 TOS 或开发用本地存储保存 MP4、PNG、JPEG 和 WebP。视频成品由用户选择归档，图文配图自动归档。PostgreSQL 保存所有者、标签和来源关系，可追溯到视频任务、Clip 或文章版本。
+- **知识检索规划。** 用户选择要索引的文档后，后台解析、清洗、分块并生成向量，由 PostgreSQL + pgvector 保存。图文工作流可按次启用 RAG 并按用户权限召回片段。
 
 ## 技术栈
 
@@ -90,14 +91,14 @@ flowchart TD
 | 前端 | React 19 · TypeScript 6 · Vite 8 · Tailwind CSS | 视频工作台、任务详情、片段预览与导出交互 |
 | 客户端媒体 | FFmpeg.wasm · WORKERFS · fflate | 读取本地视频、抽取 MP3、裁切 MP4、打包 ZIP |
 | API 与调度 | Python 3.11+ · FastAPI · Uvicorn · asyncio · SSE | 上传和任务 API、后台任务领取、处理进度推送 |
-| 模型与音频 | Groq Whisper · DeepSeek Chat · FFmpeg / ffprobe | 语音转录、文本分析和切点建议，服务端长音频分段和时长探测 |
+| 模型与音频 | 火山方舟 · 豆包语音 · 可兼容 Groq Whisper 和 DeepSeek · FFmpeg / ffprobe | 语音转录、文本分析和切点建议，服务端长音频分段和时长探测 |
 | 业务数据库 | PostgreSQL 16 · SQLAlchemy 2 · asyncpg · Alembic | 持久化任务和分析结果、待处理任务查询、迁移 |
 | 图文编排（设计） | LangGraph · LangChain · AsyncPostgresSaver | 编排选题与写作节点，持久化审核中断并恢复 |
 | 对象存储与检索（规划） | 火山引擎 TOS · Embedding · pgvector | 文件归档、文本向量索引和权限范围内的相似度检索 |
 
 ## 快速开始
 
-运行 GitHub `main` 上的视频切片工作台需要 Docker Compose、Python 3.11+、[uv](https://docs.astral.sh/uv/)、Node.js 20.19+（20.x）或 22.12+、FFmpeg / ffprobe，以及 Groq 和 DeepSeek 的 API Key。
+运行项目 A 工作台需要 Docker Compose、Python 3.11+、[uv](https://docs.astral.sh/uv/)、Node.js 20.19+（20.x）或 22.12+、FFmpeg / ffprobe，以及选定模型供应商的 API Key。
 
 **1. 启动数据库**
 
@@ -109,7 +110,7 @@ docker compose up -d postgres
 
 **2. 配置并启动后端**
 
-在 `backend` 目录将 `.env.example` 复制为 `.env`，填写 `GROQ_API_KEY` 和 `DEEPSEEK_API_KEY`。默认数据库配置与 Compose 一致。服务端 FFmpeg / ffprobe 可放入 PATH，或按环境配置 `FFMPEG_BIN_DIR`。
+在 `backend` 目录将 `.env.example` 复制为 `.env`，为登录设置至少 32 字节的 `AUTH_SECRET`。默认数据库配置与 Compose 一致。火山引擎模式使用 `MODEL_PROVIDER=ark`。方舟文字和配图需要 `ARK_API_KEY`，可以用 `ARK_IMAGE_API_KEY` 为图片配置单独的密钥。也可通过 `ARK_SHARED_ENV_FILE` 引用本机已有的 `LLM_API_KEY` 和 `IMAGE_API_KEY`。视频转录使用豆包语音服务，需要 `VOLC_ASR_API_KEY`。服务端 FFmpeg / ffprobe 可放入 PATH 或通过 `FFMPEG_BIN_DIR` 配置。
 
 ```sh
 cd backend
@@ -117,6 +118,8 @@ uv sync --locked
 uv run alembic upgrade head
 uv run uvicorn app.main:app --port 8001
 ```
+
+使用真实图文模型时设置 `CONTENT_MOCK=false`。本地验证素材和图文时可选择 `ASSET_STORAGE=local`，也可用 `CONTENT_MOCK=true` 跑离线流程。部署时设 `ASSET_STORAGE=tos` 并填写 `TOS_*`，使用私有 Bucket。Bucket CORS 允许工作台来源的 PUT、GET、HEAD 和签名请求头（包括 `Content-Type`），同时验证 Range 和下载文件名。为 `staging/` 配置过期回收策略。`STORAGE_DIR` 需持久化，供配图归档重试读取暂存文件。
 
 **3. 启动工作台**
 
@@ -139,4 +142,6 @@ npm run dev
 | [frontend/src](frontend/src) | 视频工作台、音频抽取、SSE 订阅和浏览器切片 |
 | [backend/app/api](backend/app/api) · [backend/app/workers](backend/app/workers) | FastAPI 路由和 ASR → LLM 分析 Pipeline |
 | [任务调度器](backend/app/services/task_runner.py) | PostgreSQL 轮询、并发领取和中断恢复 |
+| [项目概览](docs/overview.md) · [后端架构](docs/architecture.md) · [前端设计](docs/frontend-design.md) | 整体设计、页面、接口与模块边界 |
+| [视频裁切](docs/video-workflow.md) · [图文工作清单](docs/content-workflow.md) · [素材中心](docs/asset-center.md) | 三条链路的接入方案与验收 |
 | [端到端数据流转](端到端数据流转.md) · [架构解读](项目架构解读.md) | 视频切片基线的模块职责和处理流程 |

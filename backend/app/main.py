@@ -1,6 +1,17 @@
+import asyncio
+from contextlib import suppress
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.auth import router as auth_router
+from app.config import settings
+from app.db import engine
+from app.api.assets import router as assets_router
+from app.api.content import router as content_router
+from app.content.runtime import stop_jobs
+from app.assets.local_api import router as local_assets_router
+from app.assets.service import cleanup_loop
 from app.api.upload import router as upload_router
 from app.api.tasks import router as tasks_router
 from app.api.clips import router as clips_router
@@ -22,6 +33,10 @@ app.add_middleware(
 )
 
 # 注册路由
+app.include_router(auth_router)
+app.include_router(assets_router)
+app.include_router(content_router)
+app.include_router(local_assets_router)
 app.include_router(upload_router)
 app.include_router(tasks_router)
 app.include_router(clips_router)
@@ -31,13 +46,24 @@ app.include_router(export_router)
 @app.on_event("startup")
 async def startup_event():
     await start_task_runner()
+    app.state.asset_cleanup = asyncio.create_task(cleanup_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    app.state.asset_cleanup.cancel()
+    with suppress(asyncio.CancelledError):
+        await app.state.asset_cleanup
+    await stop_jobs()
     await stop_task_runner()
 
 
-@app.get("/api/health")
+@app.get("/api/v1/health")
+@app.get("/api/health", include_in_schema=False)
 async def health():
-    return {"status": "ok", "service": "ai-slice", "storage": "local"}
+    return {
+        "status": "ok", "service": "ai-slice", "storage": "local",
+        "database": engine.dialect.name, "asset_storage": settings.asset_storage,
+        "content_provider": "mock" if settings.content_mock else settings.model_provider,
+        "speech_provider": settings.speech_provider,
+    }

@@ -13,6 +13,7 @@ import logging
 
 from sqlalchemy import select
 
+from app.api.upload import cleanup_expired_uploads
 from app.config import settings
 from app.db import async_session
 from app.models.database import Task, TaskStatus
@@ -23,6 +24,18 @@ logger = logging.getLogger(__name__)
 _runner_tasks: list[asyncio.Task] = []
 _stop_event: asyncio.Event | None = None
 _claim_lock: asyncio.Lock | None = None
+
+
+async def _clean_uploads_loop(stop_event: asyncio.Event):
+    while not stop_event.is_set():
+        try:
+            await cleanup_expired_uploads()
+        except Exception:
+            logger.exception("Expired audio cleanup failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=300)
+        except TimeoutError:
+            pass
 
 
 async def start_task_runner() -> None:
@@ -43,6 +56,7 @@ async def start_task_runner() -> None:
         asyncio.create_task(_task_runner_loop(worker_id, _stop_event))
         for worker_id in range(concurrency)
     ]
+    _runner_tasks.append(asyncio.create_task(_clean_uploads_loop(_stop_event)))
     logger.info("Started %d task runner worker(s)", concurrency)
 
 
@@ -59,7 +73,11 @@ async def stop_task_runner() -> None:
 async def _task_runner_loop(worker_id: int, stop_event: asyncio.Event) -> None:
     logger.info("Worker #%d started", worker_id)
     while not stop_event.is_set():
-        task_id = await _claim_next_pending_task(worker_id)
+        try:
+            task_id = await _claim_next_pending_task(worker_id)
+        except Exception:
+            logger.exception("Worker #%d could not claim a task", worker_id)
+            task_id = None
         if task_id:
             try:
                 await run_video_pipeline(task_id)
@@ -91,15 +109,17 @@ async def _claim_next_pending_task(worker_id: int) -> str | None:
         async with async_session() as db:
             result = await db.execute(
                 select(Task)
-                .where(Task.status == TaskStatus.pending.value)
-                .order_by(Task.created_at.asc())
+                .where(Task.status == TaskStatus.pending.value, Task.deleted_at.is_(None), Task.owner_id.is_not(None))
+                .order_by(Task.created_at.asc(), Task.id.asc())
+                .with_for_update(skip_locked=True)
                 .limit(1)
             )
             task = result.scalar_one_or_none()
             if not task:
                 return None
 
-            task.status = TaskStatus.downloading.value
+            task.status = TaskStatus.processing.value
+            task.attempt_count += 1
             task.progress = 0
             task.progress_message = "正在排队处理..."
             await db.commit()
@@ -111,7 +131,9 @@ async def _claim_next_pending_task(worker_id: int) -> str | None:
 async def _reset_interrupted_tasks() -> None:
     """Return interrupted in-progress tasks to pending on process startup."""
     in_progress_statuses = [
+        TaskStatus.processing.value,
         TaskStatus.downloading.value,
+        TaskStatus.saving_results.value,
         TaskStatus.transcribing.value,
         TaskStatus.analyzing.value,
         TaskStatus.clipping.value,
@@ -119,7 +141,7 @@ async def _reset_interrupted_tasks() -> None:
     ]
 
     async with async_session() as db:
-        result = await db.execute(select(Task).where(Task.status.in_(in_progress_statuses)))
+        result = await db.execute(select(Task).where(Task.status.in_(in_progress_statuses), Task.deleted_at.is_(None), Task.owner_id.is_not(None)))
         tasks = result.scalars().all()
         for task in tasks:
             task.status = TaskStatus.pending.value

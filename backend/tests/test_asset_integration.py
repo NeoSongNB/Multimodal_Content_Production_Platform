@@ -1,0 +1,303 @@
+import asyncio
+from base64 import b64decode
+from datetime import timedelta
+from os import getenv
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.assets import service
+from app.assets.models import Asset, AssetUpload, now
+from app.assets.storage import get_storage
+from app.config import settings
+from app.content import asset_output, runtime
+from app.db import Base, get_db
+from app.main import app
+from app.models.database import Clip, Task, User
+
+PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGMMcj3AgA0wYRUdtBIAD/MBZzwhYEcAAAAASUVORK5CYII=")
+MP4 = bytes.fromhex("00000018667479706d703432000000006d7034326d703431")
+
+
+@pytest_asyncio.fixture
+async def env(tmp_path, monkeypatch):
+    url = getenv("ASSET_TEST_DATABASE_URL") or "sqlite+aiosqlite:///" + (tmp_path / "case.db").as_posix()
+    schema = "case_" + uuid4().hex
+    postgres = url.startswith("postgresql")
+    admin = None
+    if postgres:
+        admin = create_async_engine(url)
+        async with admin.begin() as conn:
+            await conn.execute(text(f"CREATE SCHEMA {schema}"))
+    engine = create_async_engine(url, connect_args={"server_settings": {"search_path": schema}} if postgres else {})
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def db():
+        async with sessions() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, db)
+    for module in (service, runtime, asset_output):
+        monkeypatch.setattr(module, "async_session", sessions)
+    monkeypatch.setattr(settings, "database_url", url)
+    monkeypatch.setattr(settings, "auth_secret", uuid4().hex)
+    monkeypatch.setattr(settings, "asset_storage", "local")
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "content_mock", True)
+    get_storage.cache_clear()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        yield client, sessions, postgres
+    await runtime.stop_jobs()
+    get_storage.cache_clear()
+    await engine.dispose()
+    if admin:
+        async with admin.begin() as conn:
+            await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        await admin.dispose()
+
+
+async def account(client, sessions, name):
+    response = await client.post("/api/v1/auth/register", json={"username": name, "password": "local-fixture-pass"})
+    assert response.status_code in {200, 201}, response.text
+    async with sessions() as db:
+        owner = await db.scalar(select(User.id).where(User.username == name))
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}, owner
+
+
+async def clip_for(sessions, owner):
+    async with sessions() as db:
+        task = Task(id=uuid4(), owner_id=owner, status="completed", video_filename="demo.mp4", source_path="")
+        clip = Clip(id=uuid4(), task_id=task.id, clip_index=1, title="示例片段", summary="讲解可信来源",
+                    clip_type="summary", start_time=2, end_time=6, duration=4, virality_score=80, suggested_caption="")
+        db.add_all([task, clip])
+        await db.commit()
+        return str(task.id), str(clip.id)
+
+
+async def start_upload(client, headers, data, key=None):
+    return await client.post("/api/v1/assets/uploads", json=data,
+                             headers={**headers, "Idempotency-Key": key or str(uuid4())})
+
+
+def png_payload(**changes):
+    return {"filename": "配图.png", "mime_type": "image/png", "size_bytes": len(PNG), "media_type": "image", **changes}
+
+
+async def put(client, signed, data):
+    return await client.put(signed["upload_url"], headers=signed["required_headers"], content=data)
+
+
+async def finish(client, headers, signed):
+    return await client.post(f"/api/v1/assets/uploads/{signed['upload_id']}/complete", headers=headers)
+
+
+@pytest.mark.asyncio
+async def test_video_archive_is_private_immutable_and_idempotent(env):
+    client, sessions, postgres = env
+    owner, pk = await account(client, sessions, "video-owner")
+    outsider, _ = await account(client, sessions, "video-outsider")
+    task, clip = await clip_for(sessions, pk)
+    data = {"filename": "片段.mp4", "mime_type": "video/mp4", "size_bytes": len(MP4),
+            "media_type": "video", "category": "video_clip", "source_clip_id": clip, "tags": ["教程"]}
+    assert (await start_upload(client, {}, data)).status_code == 401
+    assert (await start_upload(client, outsider, data)).status_code == 404
+    response = await start_upload(client, owner, data, "video-retry")
+    assert response.status_code == 200, response.text
+    signed = response.json()
+    assert (await finish(client, owner, signed)).status_code == 409
+    assert (await finish(client, outsider, signed)).status_code == 404
+    assert (await start_upload(client, owner, {**data, "title": "another"}, "video-retry")).status_code == 409
+    assert (await put(client, signed, MP4)).status_code == 204
+    if postgres:
+        completed = await asyncio.gather(finish(client, owner, signed), finish(client, owner, signed))
+    else:
+        completed = [await finish(client, owner, signed), await finish(client, owner, signed)]
+    assert all(response.status_code == 200 for response in completed), [response.text for response in completed]
+    detail = completed[0].json()
+    aid = detail["id"]
+    assert completed[1].json()["id"] == aid
+    assert {(r["related_type"], r["related_id"]) for r in detail["relations"]} == {("clip", clip), ("video_task", task)}
+    assert (await start_upload(client, owner, data, "video-retry")).json()["asset_id"] == aid
+    assert (await put(client, signed, b"replaced" * 3)).status_code == 204
+    assert (await client.get(f"/api/v1/assets/{aid}/preview", headers=outsider)).status_code == 404
+    assert (await client.get(f"/api/v1/assets/{aid}/relations", headers=outsider)).status_code == 404
+    preview = (await client.get(f"/api/v1/assets/{aid}/preview", headers=owner)).json()
+    partial = await client.get(preview["url"], headers={"Range": "bytes=0-7"})
+    assert partial.status_code == 206 and partial.content == MP4[:8]
+    download = (await client.get(f"/api/v1/assets/{aid}/download", headers=owner)).json()
+    read = await client.get(download["url"])
+    assert read.content == MP4 and read.headers["content-disposition"].startswith("attachment;")
+    filtered = await client.get("/api/v1/assets", headers=owner, params={"tags": "教程", "source_type": "clip", "source_id": clip})
+    assert [item["id"] for item in filtered.json()["items"]] == [aid]
+
+
+@pytest.mark.asyncio
+async def test_asset_validation_compensation_and_management(env, monkeypatch):
+    client, sessions, postgres = env
+    owner, _ = await account(client, sessions, "asset-owner")
+    outsider, _ = await account(client, sessions, "asset-outsider")
+    mkdir = await client.post("/api/v1/folders", headers=owner, json={"name": "根目录"})
+    assert mkdir.status_code == 201, mkdir.text
+    folder = mkdir.json()["id"]
+    child = (await client.post("/api/v1/folders", headers=owner, json={"name": "子目录", "parent_id": folder})).json()["id"]
+    assert (await client.patch(f"/api/v1/folders/{folder}", headers=outsider, json={"name": "非法改名"})).status_code == 404
+    assert (await client.patch(f"/api/v1/folders/{folder}", headers=owner, json={"parent_id": child})).status_code == 409
+    assert (await client.delete(f"/api/v1/folders/{folder}", headers=owner)).status_code == 409
+    assert (await start_upload(client, owner, png_payload(size_bytes=settings.asset_image_max_bytes + 1))).status_code == 413
+
+    invalid = (await start_upload(client, owner, png_payload())).json()
+    assert (await put(client, invalid, bytes(len(PNG)))).status_code == 204
+    assert (await finish(client, owner, invalid)).status_code == 415
+    assert (await put(client, invalid, PNG + b"!")).status_code == 204
+    assert (await finish(client, owner, invalid)).status_code == 422
+    assert (await client.delete(f"/api/v1/assets/uploads/{invalid['upload_id']}", headers=owner)).status_code == 204
+    assert (await finish(client, owner, invalid)).status_code == 409
+
+    signed = (await start_upload(client, owner, png_payload(folder_id=folder))).json()
+    assert (await put(client, signed, PNG)).status_code == 204
+    register = service.AssetService.register
+    def fail_first(self, **data):
+        monkeypatch.setattr(service.AssetService, "register", register)
+        raise RuntimeError("simulated DB commit failure after publish")
+    monkeypatch.setattr(service.AssetService, "register", fail_first)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as quiet:
+        assert (await finish(quiet, owner, signed)).status_code == 500
+    done = await finish(client, owner, signed)
+    assert done.status_code == 200, done.text
+    aid = done.json()["id"]
+    tags = {"asset_ids": [aid], "add_tags": ["参考", "参考"]}
+    assert (await client.post("/api/v1/assets/batch-tags", headers=outsider, json=tags)).status_code == 404
+    assert (await client.post("/api/v1/assets/batch-tags", headers=owner, json=tags)).status_code == 204
+    assert (await client.get("/api/v1/tags", headers=owner)).json() == [{"name": "参考", "count": 1}]
+    assert (await client.delete(f"/api/v1/assets/{aid}", headers=owner)).status_code == 204
+    assert (await client.get(f"/api/v1/assets/{aid}/preview", headers=owner)).status_code == 404
+    assert (await client.get("/api/v1/assets/trash", headers=owner)).json()["total"] == 1
+    assert (await client.post(f"/api/v1/assets/{aid}/restore", headers=owner)).status_code == 200
+
+    async with sessions() as db:
+        upload = await db.get(AssetUpload, UUID(invalid["upload_id"]))
+        upload.cleanup_after = now() - timedelta(seconds=10)
+        await db.commit()
+        key = upload.object_key
+    store = get_storage()
+    original_delete = store.delete
+    def fail_delete_once(object_key):
+        monkeypatch.setattr(store, "delete", original_delete)
+        raise OSError("fixture storage cleanup failure")
+    monkeypatch.setattr(store, "delete", fail_delete_once)
+    await service.cleanup_uploads()
+    assert store.head(key) is not None
+    async with sessions() as db:
+        upload = await db.get(AssetUpload, UUID(invalid["upload_id"]))
+        assert upload.cleanup_after > now()
+        upload.cleanup_after = now() - timedelta(seconds=10)
+        await db.commit()
+    await service.cleanup_uploads()
+    assert store.head(key) is None
+
+    expired = (await start_upload(client, owner, png_payload())).json()
+    async with sessions() as db:
+        upload = await db.get(AssetUpload, UUID(expired["upload_id"]))
+        upload.expires_at = now() - timedelta(seconds=10)
+        await db.commit()
+    result = await finish(client, owner, expired)
+    assert result.status_code == 409 and "过期" in result.json()["detail"]
+
+
+async def wait_status(client, auth, url, *states):
+    for _ in range(100):
+        response = await client.get(url, headers=auth)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        if data["status"] in states:
+            return data
+        await asyncio.sleep(.05)
+    pytest.fail(f"Workflow state did not reach {states}: {data}")
+
+
+async def advance_to_article(client, owner, payload):
+    created = await client.post("/api/v1/content-workflows", headers={**owner, "Idempotency-Key": str(uuid4())}, json=payload)
+    assert created.status_code == 202, created.text
+    url = "/api/v1/content-workflows/" + created.json()["workflow_id"]
+    await wait_status(client, owner, url, "topic_review_pending")
+    topics = (await client.get(url + "/topics", headers=owner)).json()
+    response = await client.post(url + "/resume/stream", headers={**owner, "Idempotency-Key": "topics-1"}, json={
+        "stage": "topic_review", "action": "approve",
+        "data": {"topic_round": topics["topic_round"], "selected_topic_id": topics["topic_candidates"][0]["id"]},
+    })
+    assert response.status_code == 200 and '"llm_token"' in response.text and '"done"' in response.text, response.text
+    await wait_status(client, owner, url, "article_review_pending")
+    return url, (await client.get(url + "/article", headers=owner)).json()
+
+
+@pytest.mark.asyncio
+async def test_content_reference_partial_archive_retry_and_cancellation(env, monkeypatch):
+    client, sessions, _ = env
+    owner, pk = await account(client, sessions, "content-owner")
+    stranger, _ = await account(client, sessions, "content-stranger")
+    task, clip = await clip_for(sessions, pk)
+    signed = (await start_upload(client, owner, png_payload(title="品牌示意图"))).json()
+    await put(client, signed, PNG)
+    ref = (await finish(client, owner, signed)).json()["id"]
+    inputs = {"topic_direction": "写作示例", "image_count": 2, "reference_asset_ids": [ref]}
+    denied = await client.post("/api/v1/content-workflows", headers={**stranger, "Idempotency-Key": "denied"}, json=inputs)
+    assert denied.status_code == 404
+    assert "品牌示意图" in (await advance_to_article(client, owner, inputs))[1]["content"]
+    url, article = await advance_to_article(client, owner, {**inputs, "video_task_id": task, "clip_ids": [clip]})
+    assert "示例片段" in article["content"] and "品牌示意图" in article["content"]
+    storage = get_storage()
+    original_put = storage.put
+    generated = runtime.MockContentProvider.generate
+    failing = True
+    calls = []
+
+    async def count_image(self, point):
+        calls.append(point)
+        return await generated(self, point)
+
+    def fail_upload_once(*args):
+        nonlocal failing
+        if failing:
+            failing = False
+            raise RuntimeError("fixture storage failure")
+        return original_put(*args)
+    monkeypatch.setattr(runtime.MockContentProvider, "generate", count_image)
+    monkeypatch.setattr(storage, "put", fail_upload_once)
+    approval = {"stage": "article_review", "action": "approve", "data": {"article_version": article["article_version"]}}
+    assert (await client.post(url + "/resume", headers={**owner, "Idempotency-Key": "approve"}, json=approval)).status_code == 202
+    await wait_status(client, owner, url, "partial_failed")
+    images = (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]
+    failed = next(item for item in images if item["status"] == "failed")
+    initial = next(item["asset_id"] for item in images if item["status"] == "completed")
+    assert failed["error_stage"] == "storage"
+    assert (await client.post(url + "/retry", headers={**owner, "Idempotency-Key": "retry-1"},
+                              json={"image_item_ids": [failed["id"]]})).status_code == 202
+    await wait_status(client, owner, url, "completed")
+    ids = [item["asset_id"] for item in (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]]
+    assert initial in ids and len(set(ids)) == 2 and len(calls) == 2
+    detail = (await client.get("/api/v1/assets/" + ids[0], headers=owner)).json()
+    assert {relation["related_type"] for relation in detail["relations"]} == {"content_workflow", "content_article", "image_item"}
+
+    run, draft = await advance_to_article(client, owner, {"topic_direction": "独立选题", "image_count": 1})
+    assert "独立选题" in draft["content"] and "品牌示意图" not in draft["content"]
+    reached, continue_generation = asyncio.Event(), asyncio.Event()
+    async def delayed(self, point):
+        reached.set()
+        await continue_generation.wait()
+        return await generated(self, point)
+    monkeypatch.setattr(runtime.MockContentProvider, "generate", delayed)
+    assert (await client.post(run + "/resume", headers={**owner, "Idempotency-Key": "approve"}, json=approval)).status_code == 202
+    await asyncio.wait_for(reached.wait(), timeout=4)
+    assert (await client.delete(run, headers=owner)).json()["status"] == "cancelled"
+    continue_generation.set()
+    await asyncio.gather(*list(runtime.jobs.values()))
+    items = (await client.get(run + "/outputs", headers=owner)).json()["image_generation_items"]
+    assert len(items) == 1 and items[0]["status"] == "cancelled" and "asset_id" not in items[0]
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Asset)) == 3

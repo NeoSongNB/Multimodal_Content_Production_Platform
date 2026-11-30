@@ -11,7 +11,7 @@ export default defineConfig({
       'Cross-Origin-Embedder-Policy': 'require-corp',
     },
     proxy: {
-      '/api': 'http://localhost:8001'
+      '/api': process.env.VITE_API_TARGET || 'http://localhost:8001'
     }
   },
   optimizeDeps: {

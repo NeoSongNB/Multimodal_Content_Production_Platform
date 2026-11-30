@@ -1,457 +1,352 @@
 import { useEffect, useRef, useState } from 'react';
-import { useParams, Link } from 'react-router-dom';
-import ProgressBar from '../components/ProgressBar';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import ClipCard from '../components/ClipCard';
 import LocalClipExportModal from '../components/LocalClipExportModal';
-import { getTask, retryTask, renameTask } from '../services/api';
+import StudioIcon from '../components/StudioIcon';
+import VideoStatus from '../components/VideoStatus';
 import {
-  exportVideoClipsLocally,
-  type LocalClipExportProgress,
-} from '../services/videoClipExporter';
-import {
-  buildClipArchiveName,
-  summarizeLocalClipExport,
-} from '../utils/localClipExport';
-import type { TaskDetail } from '../types/task';
+  apiMessage, apiStatus, getClips, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
+  type TranscriptSegment,
+} from '../services/api';
+import { archiveFile, assetError, type UploadJob } from '../services/assets';
+import { exportVideoClipsLocally, type LocalClipExportProgress } from '../services/videoClipExporter';
+import { SCENE_MODE_OPTIONS, type TaskClip, type TaskDetail } from '../types/task';
+import { formatClipTime, getClipDisplayRange } from '../utils/clipTime';
+import { summarizeLocalClipExport } from '../utils/localClipExport';
+import { formatCreatedAt, formatTaskDuration } from '../utils/taskTime';
 
 export default function TaskDetailPage() {
-  const { taskId } = useParams<{ taskId: string }>();
-  const [task, setTask] = useState<TaskDetail | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isRetrying, setIsRetrying] = useState(false);
-  const [isRenaming, setIsRenaming] = useState(false);
-  const [newTitle, setNewTitle] = useState('');
-  const [isSavingTitle, setIsSavingTitle] = useState(false);
+  const { taskId = '' } = useParams();
+  const { hash } = useLocation();
+  const [task, setTask] = useState<TaskDetail>();
+  const [loadError, setLoadError] = useState('');
+  const [connectionBusy, setConnectionBusy] = useState(false);
+  const [queue, setQueue] = useState<number | null>(null);
+  const [error, setError] = useState('');
+  const [reloading, setReloading] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+  const [needsUpload, setNeedsUpload] = useState(false);
+  const [newName, setNewName] = useState<string | null>(null);
+  const [savingName, setSavingName] = useState(false);
+  const [savingSelection, setSavingSelection] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [archiveMode, setArchiveMode] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [archives, setArchives] = useState<{ job: UploadJob; status: string; id?: string; failed?: boolean }[]>([]);
+  const [exportMessage, setExportMessage] = useState('');
+  const [exportProgress, setExportProgress] = useState<LocalClipExportProgress | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const clipExport = useRef<AbortController | null>(null);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [transcript, setTranscript] = useState<TranscriptSegment[]>();
+  const [transcriptError, setTranscriptError] = useState('');
+  const [transcriptReload, setTranscriptReload] = useState(0);
+  const active = Boolean(task && !['completed', 'failed'].includes(task.status));
+  const ready = task?.status === 'completed';
 
-  // 导出相关状态
-  const [isExporting, setIsExporting] = useState<string | null>(null);
-  const [exportMsg, setExportMsg] = useState('');
-  const [showClipModal, setShowClipModal] = useState(false);
-  const [clipExportProgress, setClipExportProgress] = useState<LocalClipExportProgress | null>(null);
-  const clipExportAbortRef = useRef<AbortController | null>(null);
-  const [startedAt, setStartedAt] = useState<number>(0);
+  useEffect(() => {
+    let current = true;
+    void getTask(taskId).then(data => {
+      if (current) { setTask(data); setLoadError(''); }
+    }).catch(problem => {
+      if (current) setLoadError(apiStatus(problem) === 404 ? '视频任务不存在或不可访问。' : apiMessage(problem, '无法读取视频任务。'));
+    });
+    return () => { current = false; };
+  }, [taskId, reloading]);
 
-  const hasResponseStatus = (
-    error: unknown,
-  ): error is { response?: { status?: number } } =>
-    typeof error === 'object' && error !== null && 'response' in error;
+  useEffect(() => () => clipExport.current?.abort(), []);
 
-  const handleSaveTitle = async () => {
-    if (!taskId || !newTitle.trim() || newTitle === task?.video_filename) {
-      setIsRenaming(false);
-      return;
+  useEffect(() => {
+    if (ready && hash.startsWith('#clip-')) document.getElementById(hash.slice(1))?.scrollIntoView({ block: 'center' });
+  }, [ready, hash]);
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const terminal = (status: string) => ['completed', 'failed'].includes(status);
+    async function refresh() {
+      const fresh = await getTask(taskId);
+      if (fresh.status === 'completed') fresh.clips = await getClips(taskId);
+      if (!controller.signal.aborted) { setTask(fresh); setConnectionBusy(false); }
+      return terminal(fresh.status);
     }
-    setIsSavingTitle(true);
+    async function connect() {
+      try {
+        if (await refresh() || controller.signal.aborted) return;
+        await subscribeTaskProgress(taskId, update => {
+          if (terminal(update.status) || controller.signal.aborted) return;
+          setQueue(update.queue_position ?? null);
+          setTask(current => current && {
+            ...current, status: update.status, progress: update.progress, progress_message: update.message,
+          });
+        }, controller.signal);
+        if (!controller.signal.aborted && await refresh()) return;
+      } catch (problem) {
+        if (controller.signal.aborted) return;
+        if (apiStatus(problem) === 404) {
+          setTask(undefined);
+          setLoadError('视频任务不存在或不可访问。');
+          return;
+        }
+        setConnectionBusy(true);
+      }
+      if (!controller.signal.aborted) timer = setTimeout(connect, 2000);
+    }
+    void connect();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [taskId, active]);
+
+  useEffect(() => {
+    if (!transcriptOpen || active) return;
+    const controller = new AbortController();
+    void getTranscript(taskId, controller.signal).then(data => {
+      if (!controller.signal.aborted) { setTranscript(data); setTranscriptError(''); }
+    }).catch(problem => {
+      if (!controller.signal.aborted) setTranscriptError(apiMessage(problem, '无法读取转录。'));
+    });
+    return () => controller.abort();
+  }, [taskId, transcriptOpen, active, transcriptReload]);
+
+  async function saveName() {
+    if (!newName?.trim() || savingName) return;
+    setSavingName(true);
+    setError('');
     try {
-      const updated = await renameTask(taskId, newTitle);
-      setTask(updated);
-      setIsRenaming(false);
-    } catch (err) {
-      console.error('重命名失败', err);
+      setTask(await renameTask(taskId, newName.trim()));
+      setNewName(null);
+    } catch (problem) {
+      setError(apiMessage(problem, '无法保存任务名称。'));
     } finally {
-      setIsSavingTitle(false);
+      setSavingName(false);
     }
-  };
+  }
 
-  const handleRetry = async () => {
-    if (!taskId || isRetrying) return;
-    setIsRetrying(true);
+  async function retry() {
+    if (retrying) return;
+    setRetrying(true);
+    setError('');
+    setNeedsUpload(false);
     try {
-      const data = await retryTask(taskId);
-      setTask(data);
-    } catch (err: unknown) {
-      console.error('重试失败', err);
-      // 400 通常表示任务已在处理中，刷新页面数据展示最新状态
-      if (hasResponseStatus(err) && err.response?.status === 400) {
-        const freshData = await getTask(taskId);
-        setTask(freshData);
+      setTask(await retryTask(taskId));
+      setTranscript(undefined);
+    } catch (problem) {
+      const message = apiMessage(problem, '无法重试，请稍后再试。');
+      setError(message);
+      if (apiStatus(problem) === 409) {
+        setNeedsUpload(message.includes('音频不可用'));
+        void getTask(taskId).then(setTask).catch(() => {});
       }
     } finally {
-      setIsRetrying(false);
+      setRetrying(false);
     }
-  };
+  }
 
-  // ── 导出处理 ──
-  const triggerDownload = (blob: Blob, filename: string) => {
+  function mergeClips(clips: TaskClip[], selectionOnly = false) {
+    const changes = new Map(clips.map(clip => [clip.id, clip]));
+    setTask(current => current && ({
+      ...current,
+      clips: current.clips.map(clip => {
+        const updated = changes.get(clip.id);
+        if (!updated) return clip;
+        return selectionOnly ? { ...clip, is_selected: updated.is_selected } : { ...updated, is_selected: clip.is_selected };
+      }),
+    }));
+  }
+
+  async function selectClips(ids: string[], selected: boolean) {
+    if (savingSelection || exporting || !ids.length) return;
+    setSavingSelection(true);
+    setError('');
+    try {
+      for (let index = 0; index < ids.length; index += 1000) {
+        mergeClips(await saveClipSelection(taskId, ids.slice(index, index + 1000), selected), true);
+      }
+    } catch (problem) {
+      setError(apiMessage(problem, '片段选择保存失败，请重试。'));
+    } finally {
+      setSavingSelection(false);
+    }
+  }
+
+  const selectedClips = task?.clips.filter(clip => clip.is_selected) ?? [];
+
+  function downloadBlob(blob: Blob, filename: string) {
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 
-  const handleExportClips = async (videoFile: File) => {
-    if (!task || !task.clips?.length) return;
+  async function saveArchives(jobs: UploadJob[]) {
+    setArchiving(true);
+    function update(job: UploadJob, status: string, id?: string, failed = false) {
+      setArchives(rows => rows.map(row => row.job.key === job.key ? { job, status, id, failed } : row));
+    }
+    try {
+      for (const job of jobs) {
+        try {
+          const asset = await archiveFile(job, status => update(job, status));
+          update(job, '已归档', asset.id);
+        } catch (problem) {
+          update(job, assetError(problem), undefined, true);
+        }
+      }
+    } finally {
+      setArchiving(false);
+    }
+  }
 
-    const abortController = new AbortController();
-    clipExportAbortRef.current = abortController;
-    setIsExporting('clips');
-    setExportMsg('');
-    setClipExportProgress(null);
-
+  async function exportClips(file: File) {
+    if (!task || !selectedClips.length || clipExport.current) return;
+    const controller = new AbortController();
+    clipExport.current = controller;
+    setExporting(true);
+    setExportMessage('');
     try {
       const result = await exportVideoClipsLocally({
-        videoFile,
-        clips: task.clips,
-        videoStartOffset: task.video_start_offset,
-        signal: abortController.signal,
-        onProgress: setClipExportProgress,
+        videoFile: file, clips: selectedClips, videoStartOffset: task.video_start_offset, archiveName: task.video_filename,
+        expectedDuration: task.video_duration, signal: controller.signal, onProgress: setExportProgress,
+        includeClipFiles: archiveMode,
       });
-
-      triggerDownload(result.blob, buildClipArchiveName(task.video_filename));
-      setShowClipModal(false);
-      setExportMsg(summarizeLocalClipExport(result));
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        setExportMsg('已取消切片');
-      } else if (error instanceof Error && error.message) {
-        setExportMsg(error.message);
-      } else {
-        setExportMsg('切片失败');
-      }
-    } finally {
-      setIsExporting(null);
-      setClipExportProgress(null);
-      clipExportAbortRef.current = null;
-    }
-  };
-
-  const handleCancelClipExport = () => {
-    clipExportAbortRef.current?.abort();
-  };
-
-
-
-  // 初始加载及状态兜底
-  useEffect(() => {
-    const fetchTask = async () => {
-      if (!taskId) return;
-      try {
-        const data = await getTask(taskId);
-        setTask(data);
-      } catch (err) {
-        console.error('获取任务详情失败', err);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-    fetchTask();
-  }, [taskId]);
-
-  useEffect(() => {
-    return () => {
-      clipExportAbortRef.current?.abort();
-    };
-  }, []);
-
-  // 请求浏览器通知权限（静默请求，不弹窗）
-  useEffect(() => {
-    if ('Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission();
-    }
-  }, []);
-
-  // 任务完成时发送浏览器通知
-  const sendCompletionNotification = (taskName: string, status: string) => {
-    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
-      const isSuccess = status === 'done';
-      new Notification(isSuccess ? '✅ 切片完成！' : '❌ 处理失败', {
-        body: taskName,
-        icon: '/vite.svg',
-      });
-    }
-  };
-
-  // SSE 实时进度 + 轮询兜底
-  useEffect(() => {
-    if (!taskId || !task || ['done', 'failed'].includes(task.status)) return;
-
-    let pollingTimer: ReturnType<typeof setInterval> | null = null;
-    let sseActive = false;
-
-    // 轮询兜底：SSE 断开时每 5 秒拉一次状态
-    const startPolling = () => {
-      if (pollingTimer) return;
-      pollingTimer = setInterval(async () => {
-        try {
-          const data = await getTask(taskId);
-          setTask(data);
-          if (['done', 'failed'].includes(data.status)) {
-            sendCompletionNotification(data.video_filename, data.status);
-            stopPolling();
-          }
-        } catch (err) {
-          console.error('Polling error:', err);
-        }
-      }, 5000);
-    };
-
-    const stopPolling = () => {
-      if (pollingTimer) {
-        clearInterval(pollingTimer);
-        pollingTimer = null;
-      }
-    };
-
-    // SSE 优先
-    const eventSource = new EventSource(`/api/tasks/${taskId}/progress`);
-    
-    eventSource.onopen = () => {
-      sseActive = true;
-      stopPolling(); // SSE 成功连接，停止轮询
-    };
-
-    eventSource.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        if (data.started_at && data.started_at > 0) {
-          setStartedAt(data.started_at);
-        }
-        setTask(prev => {
-          if (!prev) return prev;
-          
-          const updated = {
-            ...prev,
-            progress: data.progress,
-            progress_message: data.message,
-            status: data.status,
-          };
-
-          if (data.status === 'done' && prev.status !== 'done') {
-            getTask(taskId).then(completedData => setTask(completedData));
-            sendCompletionNotification(prev.video_filename, 'done');
-          }
-          if (data.status === 'failed' && prev.status !== 'failed') {
-            sendCompletionNotification(prev.video_filename, 'failed');
-          }
-
-          return updated;
+      setExportOpen(false);
+      if (archiveMode) {
+        const byIndex = new Map(selectedClips.map(clip => [clip.clip_index, clip]));
+        const jobs = result.files.flatMap(({ clipIndex, filename, blob }) => {
+          const clip = byIndex.get(clipIndex);
+          return clip ? [{ file: blob, key: crypto.randomUUID(), filename, clipId: clip.id, title: clip.title }] : [];
         });
-
-        if (data.status === 'done' || data.status === 'failed') {
-          eventSource.close();
-        }
-      } catch (err) {
-        console.error('SSE Error:', err);
+        setArchives(jobs.map(job => ({ job, status: '等待上传' })));
+        if (result.failed.length) setExportMessage('裁切失败 ' + result.failed.length + ' 段，已生成的片段继续归档。');
+        void saveArchives(jobs);
+      } else if (result.blob) {
+        downloadBlob(result.blob, result.filename);
+        setExportMessage(summarizeLocalClipExport(result));
       }
-    };
-
-    eventSource.onerror = () => {
-      console.log('SSE disconnected, falling back to polling');
-      sseActive = false;
-      eventSource.close();
-      startPolling(); // SSE 断开，自动降级为轮询
-    };
-
-    return () => {
-      eventSource.close();
-      stopPolling();
-    };
-  }, [taskId, task?.status]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  if (isLoading) {
-    return (
-      <div className="flex justify-center items-center py-20">
-        <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-violet-500"></div>
-      </div>
-    );
+    } catch (problem) {
+      setExportMessage(controller.signal.aborted ? '已取消裁切。' : apiMessage(problem, '裁切失败。'));
+    } finally {
+      setExporting(false);
+      setExportProgress(null);
+      clipExport.current = null;
+    }
   }
 
-  if (!task) {
-    return (
-      <div className="text-center py-20 glass-card">
-        <h3 className="text-xl font-semibold mb-2">未找到该任务</h3>
-        <p className="text-slate-400 mb-6">检查链接是否正确或返回列表页</p>
-        <Link to="/tasks" className="btn-secondary">返回任务列表</Link>
-      </div>
-    );
-  }
+  const back = <Link className="back-link" to="/tasks"><StudioIcon name="back" />视频任务</Link>;
+  if (!task) return <>{back}<section className="surface empty-state" role="status">
+    <h1>{loadError || '正在加载视频任务…'}</h1>
+    {loadError && <button className="btn-secondary" onClick={() => { setLoadError(''); setReloading(value => value + 1); }}>重新加载</button>}
+  </section></>;
 
+  const duration = formatTaskDuration(task.video_duration);
+  const context = new URLSearchParams({ task: taskId });
+  for (const clip of selectedClips) context.append('clip', clip.id);
   return (
-    <div className="max-w-6xl mx-auto pt-6">
-      {/* 头部面包屑与标题 */}
-      <div className="mb-8">
-        <Link to="/tasks" className="text-sm border flex items-center justify-center p-0 m-0 w-8 h-8 rounded-lg bg-slate-800 text-slate-400 hover:text-white border-slate-700 hover:bg-slate-700 transition-colors mb-4">
-          <svg className="w-4 h-4 text-center mx-auto" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
-          </svg>
-        </Link>
-        <h2 className="text-2xl font-bold flex items-center gap-3 group">
-          {isRenaming ? (
-            <div className="flex items-center gap-2">
-               <input
-                 type="text"
-                 value={newTitle}
-                 onChange={(e) => setNewTitle(e.target.value)}
-                 className="bg-slate-800 border items-center border-slate-600 rounded px-2 py-1 text-white text-xl outline-none focus:border-violet-500 w-[500px]"
-                 autoFocus
-                 disabled={isSavingTitle}
-                 onKeyDown={async (e) => {
-                    if (e.key === 'Enter') {
-                      await handleSaveTitle();
-                    } else if (e.key === 'Escape') {
-                      setIsRenaming(false);
-                    }
-                 }}
-                 onBlur={() => {
-                    if (!isSavingTitle) setIsRenaming(false);
-                 }}
-               />
-               {isSavingTitle && (
-                  <svg className="animate-spin h-5 w-5 text-violet-500" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
-               )}
-            </div>
-          ) : (
-            <div className="flex items-center gap-3">
-              <span>{task.video_filename}</span>
-              <button 
-                onClick={() => {
-                  setNewTitle(task.video_filename);
-                  setIsRenaming(true);
-                }}
-                className="opacity-0 group-hover:opacity-100 transition-opacity p-1.5 text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 rounded"
-                title="重命名"
-              >
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                </svg>
-              </button>
-            </div>
-          )}
-          <span className="text-xs font-normal py-1 px-3 rounded-full bg-slate-800 text-slate-400 border border-slate-700 ml-auto">
-            {new Date(task.created_at).toLocaleString()}
-          </span>
-        </h2>
-      </div>
-
-      {/* 进度条区块 */}
-      <ProgressBar 
-        progress={task.progress} 
-        message={task.error_message || task.progress_message} 
-        status={task.status}
-        startedAt={startedAt}
-      />
-
-      {/* 失败或卡在等待中时显示重试按钮 */}
-      {(task.status === 'failed' || (task.status === 'pending' && task.progress === 0)) && (
-        <div className="mt-4 flex justify-center">
-          <button
-            onClick={handleRetry}
-            disabled={isRetrying}
-            className="px-6 py-3 bg-violet-600 hover:bg-violet-500 disabled:bg-slate-600 text-white rounded-xl font-medium transition-all duration-200 flex items-center gap-2"
-          >
-            {isRetrying ? (
-              <>
-                <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
-                重新处理中...
-              </>
-            ) : (
-              <>
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
-                重新处理
-              </>
-            )}
-          </button>
+    <>
+      {back}
+      <header className="page-heading">
+        <div>
+          {newName === null ? <h1>{task.video_filename}</h1> : <form className="button-row" onSubmit={event => {
+            event.preventDefault(); void saveName();
+          }}>
+            <input className="rename-input" aria-label="任务名称" value={newName} required maxLength={500} autoFocus
+              onChange={event => setNewName(event.target.value)} disabled={savingName} />
+            <button className="btn-primary" disabled={savingName}>保存</button>
+            <button className="btn-secondary" type="button" disabled={savingName} onClick={() => setNewName(null)}>取消</button>
+          </form>}
+          <p>{SCENE_MODE_OPTIONS.find(scene => scene.value === task.scene_mode)?.label}{duration ? ' · ' + duration : ''} · {formatCreatedAt(task.created_at)}</p>
         </div>
-      )}
-
-
-      {/* 切片结果列表区块 */}
-      <div className="mt-12">
-        <div className="flex justify-between items-end mb-6">
-          <h3 className="text-xl font-bold">
-            生成切片 <span className="text-violet-400 ml-2">{task.clips?.length || 0}</span>
-          </h3>
-           {task.status !== 'done' && task.status !== 'failed' && (
-             <div className="text-sm text-slate-400 flex items-center gap-2">
-               <span className="relative flex h-3 w-3">
-                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-violet-400 opacity-75"></span>
-                 <span className="relative inline-flex rounded-full h-3 w-3 bg-violet-500"></span>
-               </span>
-               后台处理中，可放心离开此页面
-             </div>
-          )}
+        <div className="button-row">
+          <VideoStatus status={task.status} />
+          {newName === null && <button className="btn-secondary" onClick={() => setNewName(task.video_filename)}>重命名</button>}
         </div>
-
-        {showClipModal && (
-          <LocalClipExportModal
-            taskFilename={task.video_filename}
-            clipCount={task.clips?.length || 0}
-            exporting={isExporting === 'clips'}
-            exportMessage={exportMsg}
-            progress={clipExportProgress}
-            onClose={() => {
-              if (isExporting === 'clips') return;
-              setShowClipModal(false);
-            }}
-            onConfirm={handleExportClips}
-            onCancelExport={handleCancelClipExport}
-          />
-        )}
-
-        {/* 导出操作栏 */}
-        {task.status === 'done' && task.clips && task.clips.length > 0 && (
-          <div className="flex flex-wrap gap-3 mb-6">
-            <button
-              onClick={() => {
-                setExportMsg('');
-                setClipExportProgress(null);
-                setShowClipModal(true);
-              }}
-              disabled={isExporting === 'clips'}
-              className="flex items-center gap-2 px-4 py-2.5 bg-emerald-600/20 border border-emerald-500/30 text-emerald-300 rounded-xl text-sm font-medium hover:bg-emerald-600/30 hover:border-emerald-500/50 transition-all"
-            >
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14.121 14.121L19 19m-7-7l7-7m-7 7l-2.879 2.879M12 12L9.121 9.121m0 5.758a3 3 0 10-4.243 4.243 3 3 0 004.243-4.243zm0-5.758a3 3 0 10-4.243-4.243 3 3 0 004.243 4.243z" /></svg>
-              ✂️ 一键切片
-            </button>
-
-            {exportMsg && !showClipModal && (
-              <span className="flex items-center text-xs text-emerald-400 ml-2">✓ {exportMsg}</span>
-            )}
+      </header>
+      {error && <p className="form-error page-error" role="alert">{error}</p>}
+      {!ready && <section className="surface work-panel">
+        <header className="section-heading"><h2>视频分析</h2>{active && <span className="tabular">{task.progress}%</span>}</header>
+        <div className="work-body form-stack">
+          <p role="status">{task.error_message || task.progress_message}</p>
+          {active && <progress max={100} value={task.progress} aria-label="视频分析进度" />}
+          {task.status === 'pending' && queue !== null && <p className="muted">你前面有 {queue} 个待处理任务。</p>}
+          {connectionBusy && active && <p className="muted" role="status">进度连接已断开，正在重新连接。</p>}
+          {task.status === 'failed' && <div className="button-row">
+            {needsUpload ? <Link className="btn-primary" to="/upload">重新上传</Link> :
+              <button className="btn-primary" disabled={retrying} onClick={() => { void retry(); }}>{retrying ? '正在重试…' : '重试任务'}</button>}
+          </div>}
+        </div>
+      </section>}
+      {ready && <div className="detail-grid">
+        <section className="surface work-panel">
+          <div className="section-heading">
+            <h2>片段方案 <span className="muted">{task.clips.length}</span></h2>
+            {task.clips.length > 0 && <div className="button-row">
+              <button className="btn-quiet" disabled={savingSelection || exporting} onClick={() => { void selectClips(task.clips.map(clip => clip.id), true); }}>全选</button>
+              <button className="btn-quiet" disabled={savingSelection || exporting || !selectedClips.length} onClick={() => { void selectClips(selectedClips.map(clip => clip.id), false); }}>清除选择</button>
+            </div>}
           </div>
-        )}
-
-        {task.clips && task.clips.length > 0 ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {task.clips.map(clip => (
-              <ClipCard
-                key={clip.id}
-                clip={clip}
-                videoStartOffset={task.video_start_offset}
-              />
-            ))}
+          {task.clips.length === 0 ? <div className="empty-state"><StudioIcon name="video" /><h3>本次没有可用片段</h3>
+            <p>可查看右侧的转录结果，或选择其他视频新建任务。</p></div> :
+            <div className="clip-list">
+              {task.clips.map(clip => {
+                const range = getClipDisplayRange({
+                  startTime: clip.start_time, endTime: clip.end_time, videoStartOffset: task.video_start_offset,
+                  hasGeneratedClip: Boolean(clip.download_url),
+                });
+                return <div className="clip-row" key={clip.id} id={'clip-' + clip.id}>
+                  <label className="clip-select">
+                    <input type="checkbox" aria-label={'选择片段 ' + clip.title} checked={Boolean(clip.is_selected)} disabled={savingSelection || exporting}
+                      onChange={event => { void selectClips([clip.id], event.target.checked); }} />
+                    <span className="time-range">{formatClipTime(range.startTime)} – {formatClipTime(range.endTime)}</span>
+                  </label>
+                  <div className="clip-info">
+                    <strong>{clip.title}</strong><p>{clip.summary}</p>
+                    <details>
+                      <summary>片段详情与编辑</summary>
+                      <ClipCard clip={clip} videoStartOffset={task.video_start_offset} onSaved={updated => mergeClips([updated])} />
+                    </details>
+                  </div>
+                </div>;
+              })}
+            </div>}
+        </section>
+        <aside className="surface work-sidebar">
+          <div className="section-heading"><h2>本地导出</h2><StudioIcon name="download" /></div>
+          <div className="work-body form-stack">
+            <p>已选 <strong>{selectedClips.length}</strong> 个片段。导出时请选择原视频。</p>
+            <button className="btn-primary" disabled={!selectedClips.length || savingSelection || exporting} onClick={() => {
+              setExportMessage(''); setArchiveMode(false); setExportOpen(true);
+            }}>裁切并下载</button>
+            <button className="btn-secondary" disabled={!selectedClips.length || savingSelection || exporting || archiving} onClick={() => {
+              setExportMessage(''); setArchiveMode(true); setExportOpen(true);
+            }}>保存到素材中心</button>
+            {archives.length > 0 && <ul className="form-stack" aria-live="polite">{archives.map(({ job, status, id, failed }) =>
+              <li key={job.key} className="form-stack">
+                <strong className="break-all">{job.filename}</strong><span className={failed ? 'form-error' : 'muted'}>{status}</span>
+                <div className="button-row">
+                  {id && <Link className="btn-quiet" to={'/assets/' + id}>查看素材</Link>}
+                  {failed && <button className="btn-quiet" disabled={archiving} onClick={() => void saveArchives([job])}>重试归档</button>}
+                  <button className="btn-quiet" onClick={() => downloadBlob(job.file, job.filename)}>本地下载</button>
+                </div>
+              </li>)}</ul>}
+            {exportMessage && !exportOpen && <p role="status">{exportMessage}</p>}
+            {selectedClips.length > 0 && !savingSelection && !exporting &&
+              <Link className="btn-secondary" to={'/content/new?' + context.toString()}>用选中片段创作</Link>}
+            <details className="form-disclosure" onToggle={event => setTranscriptOpen(event.currentTarget.open)}>
+              <summary>查看转录</summary>
+              {transcriptError ? <div><p className="form-error" role="alert">{transcriptError}</p>
+                <button className="btn-quiet" onClick={() => { setTranscriptError(''); setTranscriptReload(value => value + 1); }}>重新加载</button></div> :
+                transcript ? transcript.length ? <ol className="transcript">
+                  {transcript.map((line, index) => <li key={index}><time>{formatClipTime(Math.max(0, line.start - task.video_start_offset))}</time><p>{line.text}</p></li>)}
+                </ol> : <p>没有可用的转录文本。</p> : <p role="status">正在读取转录…</p>}
+            </details>
           </div>
-        ) : task.status === 'done' ? (
-          <div className="glass-card p-12 text-center">
-            <svg className="w-12 h-12 mx-auto mb-4 text-slate-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9.75 9.75l4.5 4.5m0-4.5l-4.5 4.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-            </svg>
-            <p className="text-slate-300 text-lg font-medium mb-2">本次未生成切片</p>
-            <p className="text-slate-500 text-sm mb-6">
-              可能原因：转录结果为空、AI 未识别到精彩片段、或处理过程异常。
-              <br />请检查上方的处理状态消息获取详情。
-            </p>
-            <button
-              onClick={handleRetry}
-              disabled={isRetrying}
-              className="px-5 py-2.5 bg-violet-600 hover:bg-violet-500 disabled:bg-slate-600 text-white rounded-xl text-sm font-medium transition-all duration-200 inline-flex items-center gap-2"
-            >
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
-              重新处理
-            </button>
-          </div>
-        ) : (
-          <div className="glass-card p-12 text-center flex flex-col items-center justify-center opacity-60 min-h-[300px]">
-            <div className="grid grid-cols-3 gap-4 w-full max-w-sm mb-6 opacity-30">
-              <div className="h-2 w-full bg-slate-700 rounded animate-pulse"></div>
-              <div className="h-2 w-full bg-slate-700 rounded animate-pulse delay-75"></div>
-              <div className="h-2 w-full bg-slate-700 rounded animate-pulse delay-150"></div>
-            </div>
-            <p className="text-slate-400">正在等待提取剪辑点...</p>
-          </div>
-        )}
-      </div>
-    </div>
+        </aside>
+      </div>}
+      {exportOpen && <LocalClipExportModal taskFilename={task.video_filename} clipCount={selectedClips.length}
+        exporting={exporting} exportMessage={exportMessage} progress={exportProgress} archive={archiveMode}
+        onClose={() => { if (!exporting) setExportOpen(false); }} onConfirm={exportClips} onCancelExport={() => clipExport.current?.abort()} />}
+    </>
   );
 }

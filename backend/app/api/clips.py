@@ -1,120 +1,98 @@
-"""切片结果接口：列表、下载"""
+"""Read and edit video Clip Plans."""
 
-import os
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import select, update
 
-from app.config import settings
+from app.api.auth import current_owner
+from app.api.tasks import owned_task
 from app.db import get_db
-from app.models import Clip, ClipResponse
+from app.models.database import Clip, Task
+from app.models.schemas import ClipResponse
 
-router = APIRouter(prefix="/api", tags=["clips"])
+router = APIRouter(prefix="/api/v1", tags=["clips"])
 
 
-@router.get("/tasks/{task_id}/clips", response_model=list[ClipResponse])
-async def list_clips(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    """获取指定任务的切片列表"""
-    result = await db.execute(
+class ClipSelection(BaseModel):
+    clip_ids: list[UUID] = Field(min_length=1, max_length=1000)
+    selected: bool
+
+
+class ClipUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str = Field(default="", min_length=1, max_length=200)
+    suggested_caption: str = Field(default="", max_length=10000)
+    tags: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]] = Field(default_factory=list, max_length=30)
+    is_selected: bool = False
+
+
+async def owned_clip(db, clip_id: UUID, owner: UUID):
+    clip = await db.scalar(
+        select(Clip).join(Task).where(Clip.id == clip_id, Task.owner_id == owner, Task.deleted_at.is_(None))
+    )
+    if clip is None:
+        raise HTTPException(404, "片段不存在")
+    return clip
+
+
+@router.get("/video-tasks/{task_id}/clips", response_model=list[ClipResponse])
+async def list_clips(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    await owned_task(db, task_id, owner)
+    return list(await db.scalars(
         select(Clip).where(Clip.task_id == task_id).order_by(Clip.clip_index)
-    )
-    clips = result.scalars().all()
-
-    clip_responses = []
-    for clip in clips:
-        resp = ClipResponse.model_validate(clip)
-        if clip.file_key:
-            resp.download_url = f"/api/clips/{clip.id}/download"
-        clip_responses.append(resp)
-
-    return clip_responses
+    ))
 
 
-@router.get("/clips/{clip_id}/download")
-async def download_clip(clip_id: UUID, db: AsyncSession = Depends(get_db)):
-    """从本地存储下载切片文件"""
-    result = await db.execute(select(Clip).where(Clip.id == clip_id))
-    clip = result.scalar_one_or_none()
-    if not clip:
-        raise HTTPException(status_code=404, detail="切片不存在")
-    if not clip.file_key:
-        raise HTTPException(status_code=404, detail="切片文件尚未生成")
-
-    # file_key 存的是本地相对路径 clips/{task_id}/filename.mp4
-    file_path = os.path.join(settings.storage_dir, clip.file_key)
-    if not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail=f"切片文件不存在: {clip.file_key}")
-
-    return FileResponse(
-        file_path,
-        media_type="video/mp4",
-        filename=os.path.basename(file_path),
-    )
+@router.patch("/video-tasks/{task_id}/clips/selection", response_model=list[ClipResponse])
+async def select_clips(task_id: UUID, data: ClipSelection, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    await owned_task(db, task_id, owner, lock=True)
+    ids = set(data.clip_ids)
+    query = (Clip.task_id == task_id, Clip.id.in_(ids))
+    changed = await db.scalars(update(Clip).where(*query).values(is_selected=data.selected).returning(Clip))
+    clips = list(changed)
+    if len(clips) != len(ids):
+        await db.rollback()
+        raise HTTPException(404, "选择中包含无效片段")
+    await db.commit()
+    return sorted(clips, key=lambda clip: clip.clip_index)
 
 
-@router.post("/clips/{clip_id}/viral-titles")
-async def generate_viral_titles(clip_id: UUID, db: AsyncSession = Depends(get_db)):
-    """为指定切片生成 5 个抖音风格爆款标题（每次调用覆盖旧结果）"""
+@router.get("/clips/{clip_id}", response_model=ClipResponse)
+async def get_clip(clip_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    return await owned_clip(db, clip_id, owner)
+
+
+@router.patch("/clips/{clip_id}", response_model=ClipResponse)
+async def update_clip(clip_id: UUID, data: ClipUpdate, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    clip = await owned_clip(db, clip_id, owner)
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(clip, field, value)
+    await db.commit()
+    return clip
+
+
+@router.post("/clips/{clip_id}/title-variants")
+async def generate_viral_titles(clip_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     from app.services.viral_title_generator import ViralTitleGenerator
-    from app.models import ViralTitlesResponse
 
-    result = await db.execute(select(Clip).where(Clip.id == clip_id))
-    clip = result.scalar_one_or_none()
-    if not clip:
-        raise HTTPException(status_code=404, detail="切片不存在")
-
-    # 构建上下文
-    clip_context = {
-        "title": clip.title,
-        "summary": clip.summary,
-        "clip_type": clip.clip_type,
-        "suggested_caption": clip.suggested_caption,
-    }
-
-    generator = ViralTitleGenerator()
-    titles = await generator.generate(clip_context)
-
-    # 持久化到数据库
+    clip = await owned_clip(db, clip_id, owner)
+    context = {field: getattr(clip, field) for field in ("title", "summary", "clip_type", "suggested_caption")}
+    titles = await ViralTitleGenerator().generate(context)
     clip.viral_titles = titles
     await db.commit()
-
-    return ViralTitlesResponse(
-        clip_id=str(clip_id),
-        viral_titles=titles,
-    )
+    return {"clip_id": clip_id, "titles": titles}
 
 
 @router.post("/clips/{clip_id}/editing-guide")
-async def generate_editing_guide(clip_id: UUID, db: AsyncSession = Depends(get_db)):
-    """为指定切片生成结构化剪辑思路（每次调用覆盖旧结果）"""
+async def generate_editing_guide(clip_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     from app.services.editing_guide_generator import EditingGuideGenerator
-    from app.models import EditingGuideResponse
 
-    result = await db.execute(select(Clip).where(Clip.id == clip_id))
-    clip = result.scalar_one_or_none()
-    if not clip:
-        raise HTTPException(status_code=404, detail="切片不存在")
-
-    # 构建上下文
-    clip_context = {
-        "title": clip.title,
-        "summary": clip.summary,
-        "clip_type": clip.clip_type,
-        "duration": clip.duration,
-        "virality_score": clip.virality_score,
-    }
-
-    generator = EditingGuideGenerator()
-    guide = await generator.generate(clip_context)
-
-    # 持久化到数据库
+    clip = await owned_clip(db, clip_id, owner)
+    context = {field: getattr(clip, field) for field in ("title", "summary", "clip_type", "duration")}
+    guide = await EditingGuideGenerator().generate(context)
     clip.editing_guide = guide
     await db.commit()
-
-    return EditingGuideResponse(
-        clip_id=str(clip_id),
-        editing_guide=guide,
-    )
+    return {"clip_id": clip_id, "editing_guide": guide}

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # ── Request Schemas ──
@@ -39,6 +39,8 @@ class ClipResponse(BaseModel):
     duration: float
     virality_score: int
     suggested_caption: str
+    tags: list[str] = Field(default_factory=list)
+    is_selected: bool = False
     file_key: str | None = None
     download_url: str | None = None
     viral_titles: list[str] | None = None
@@ -53,7 +55,7 @@ class TaskResponse(BaseModel):
     id: UUID
     status: str
     video_filename: str
-    source_path: str = ""  # 本地存储路径（用于剪映导出时引用）
+    attempt_count: int = 0
     video_duration: float | None = None
     scene_mode: str = "livestream"
     video_start_offset: float = 0.0
@@ -62,7 +64,7 @@ class TaskResponse(BaseModel):
     error_message: str | None = None
     created_at: datetime
     updated_at: datetime
-    clips: list[ClipResponse] = []
+    clips: list[ClipResponse] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
 

@@ -8,6 +8,7 @@ interface LocalClipExportModalProps {
   taskFilename: string;
   clipCount: number;
   exporting: boolean;
+  archive?: boolean;
   exportMessage: string;
   progress: LocalClipExportProgress | null;
   onClose: () => void;
@@ -19,6 +20,7 @@ export default function LocalClipExportModal({
   taskFilename,
   clipCount,
   exporting,
+  archive = false,
   exportMessage,
   progress,
   onClose,
@@ -58,19 +60,21 @@ export default function LocalClipExportModal({
       onClick={() => !exporting && onClose()}
     >
       <div
-        className="bg-slate-800 border border-slate-700 rounded-2xl p-6 w-[520px] max-w-[92vw] shadow-2xl"
+        className="bg-slate-100 border border-slate-200 rounded-2xl p-6 w-[520px] max-w-[92vw] shadow-2xl"
+        role="dialog" aria-modal="true" aria-labelledby="clip-export-heading"
         onClick={(event) => event.stopPropagation()}
+        onKeyDown={event => { if (event.key === 'Escape' && !exporting) onClose(); }}
       >
-        <h3 className="text-lg font-bold mb-1">✂️ 一键切片</h3>
-        <p className="text-sm text-slate-400 mb-4">
-          选择本任务对应的原视频文件，浏览器会在本地完成 {clipCount} 段切片，不会重新上传整段视频。
+        <h3 id="clip-export-heading" className="text-lg font-bold mb-1">{archive ? '裁切并保存到素材中心' : '一键切片'}</h3>
+        <p className="text-sm text-slate-600 mb-4">
+          选择本任务对应的原视频文件，浏览器会在本地完成 {clipCount} 段切片。{archive ? '只上传裁切后的成品。' : '完成后可以直接下载。'}
         </p>
 
         <div
           className={`rounded-2xl border-2 border-dashed transition-all duration-200 p-5 mb-4 cursor-pointer ${
             isDragging
               ? 'border-violet-500 bg-violet-500/10'
-              : 'border-slate-600 bg-slate-900/70 hover:border-slate-500'
+              : 'border-slate-300 bg-white hover:border-slate-500'
           } ${exporting ? 'pointer-events-none opacity-70' : ''}`}
           onClick={() => fileInputRef.current?.click()}
           onDragOver={(event) => {
@@ -96,8 +100,8 @@ export default function LocalClipExportModal({
             <div className="space-y-2">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-sm font-medium text-white break-all">{selectedFile.name}</p>
-                  <p className="text-xs text-slate-400 mt-1">
+                  <p className="text-sm font-medium text-slate-900 break-all">{selectedFile.name}</p>
+                  <p className="text-xs text-slate-600 mt-1">
                     {formatFileSize(selectedFile.size)}
                     {selectionResult?.isLikelyMatch ? ' · 与当前任务匹配' : ''}
                   </p>
@@ -105,7 +109,7 @@ export default function LocalClipExportModal({
                 {!exporting && (
                   <button
                     type="button"
-                    className="shrink-0 px-3 py-1.5 text-xs rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition-colors"
+                    className="shrink-0 px-3 py-1.5 text-xs rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 transition-colors"
                     onClick={(event) => {
                       event.stopPropagation();
                       fileInputRef.current?.click();
@@ -117,7 +121,7 @@ export default function LocalClipExportModal({
               </div>
 
               {selectionResult?.warning && (
-                <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
+                <p className="text-xs text-amber-800 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
                   {selectionResult.warning}
                 </p>
               )}
@@ -125,22 +129,25 @@ export default function LocalClipExportModal({
           ) : (
             <div className="text-center py-3">
               <div className="w-14 h-14 mx-auto mb-3 rounded-2xl bg-violet-500/10 border border-violet-500/20 flex items-center justify-center">
-                <svg className="w-7 h-7 text-violet-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg className="w-7 h-7 text-indigo-700" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
                 </svg>
               </div>
-              <p className="text-sm font-medium text-white">点击选择或拖入原视频文件</p>
-              <p className="text-xs text-slate-400 mt-2">
-                建议选择与任务文件名相同的原视频：<span className="text-violet-300 break-all">{taskFilename}</span>
+              <button type="button" autoFocus className="btn-secondary" onClick={event => {
+                event.stopPropagation();
+                fileInputRef.current?.click();
+              }}>选择原视频</button>
+              <p className="text-xs text-slate-600 mt-2">
+                建议选择与任务文件名相同的原视频：<span className="text-indigo-700 break-all">{taskFilename}</span>
               </p>
             </div>
           )}
         </div>
 
         {progress && (
-          <div className="mb-4 rounded-xl bg-slate-900/80 border border-slate-700 px-4 py-3">
-            <p className="text-sm text-violet-300">{progress.message}</p>
-            <p className="text-xs text-slate-400 mt-1">
+          <div className="mb-4 rounded-xl bg-slate-50 border border-slate-200 px-4 py-3">
+            <p className="text-sm text-indigo-700">{progress.message}</p>
+            <p className="text-xs text-slate-600 mt-1">
               {progress.stage === 'clipping'
                 ? `阶段：本地切片 · ${progress.currentClip}/${progress.totalClips}`
                 : progress.stage === 'zipping'
@@ -155,7 +162,7 @@ export default function LocalClipExportModal({
         )}
 
         {exportMessage && (
-          <p className="text-xs text-slate-300 bg-slate-900/70 border border-slate-700 rounded-lg px-3 py-2 mb-4">
+          <p className="text-xs text-slate-700 bg-white border border-slate-200 rounded-lg px-3 py-2 mb-4">
             {exportMessage}
           </p>
         )}
@@ -165,7 +172,7 @@ export default function LocalClipExportModal({
             <button
               type="button"
               onClick={onCancelExport}
-              className="px-4 py-2 text-sm text-amber-300 hover:text-amber-200 transition-colors"
+              className="px-4 py-2 text-sm text-amber-800 hover:text-amber-800 transition-colors"
             >
               取消切片
             </button>
@@ -173,7 +180,7 @@ export default function LocalClipExportModal({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-sm text-slate-400 hover:text-white transition-colors"
+              className="px-4 py-2 text-sm text-slate-600 hover:text-white transition-colors"
             >
               关闭
             </button>
@@ -188,7 +195,7 @@ export default function LocalClipExportModal({
             }}
             className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-600 text-white rounded-lg text-sm font-medium transition-colors"
           >
-            {exporting ? '切片中...' : '开始切片'}
+            {exporting ? '切片中...' : archive ? '裁切并归档' : '开始切片'}
           </button>
         </div>
       </div>

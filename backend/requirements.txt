@@ -16,3 +16,7 @@ pydub==0.25.1
 python-multipart==0.0.12
 httpx==0.27.0
 psycopg[binary]>=3.2
+PyJWT>=2.10,<3
+langgraph>=1.0.7,<2
+langgraph-checkpoint-postgres>=3,<4
+tos>=2.9,<3

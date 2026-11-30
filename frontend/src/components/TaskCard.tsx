@@ -14,7 +14,7 @@ export default function TaskCard({
 }) {
   const getStatusColor = (status: string) => {
     switch (status) {
-      case 'done': return 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30';
+      case 'completed': return 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30';
       case 'failed': return 'bg-red-500/20 text-red-400 border-red-500/30';
       case 'pending': return 'bg-slate-500/20 text-slate-400 border-slate-500/30';
       default: return 'bg-violet-500/20 text-violet-400 border-violet-500/30';
@@ -23,19 +23,19 @@ export default function TaskCard({
 
   const getStatusText = (status: string) => {
     switch (status) {
-      case 'done': return '已完成';
+      case 'completed': return '已完成';
       case 'failed': return '处理失败';
       case 'pending': return '等待处理';
-      case 'downloading': return '下载源视频';
+      case 'processing': return '准备音频';
       case 'transcribing': return '提取字幕';
       case 'analyzing': return 'AI 分析中';
       case 'clipping': return '视频切片中';
-      case 'uploading': return '上传切片';
+      case 'saving_results': return '保存片段';
       default: return '处理中';
     }
   };
 
-  const isProcessing = ['downloading', 'transcribing', 'analyzing', 'clipping', 'uploading'].includes(task.status);
+  const isProcessing = ['processing', 'transcribing', 'analyzing', 'clipping', 'saving_results'].includes(task.status);
   
   // Format date
   const date = new Date(task.created_at);

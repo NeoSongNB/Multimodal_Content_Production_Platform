@@ -8,11 +8,10 @@ interface ProgressBarProps {
 }
 
 const STEPS = [
-  { id: 'downloading', label: '准备源数据', detail: '正在下载并解码源视频文件...' },
+  { id: 'processing', label: '准备音频', detail: '正在读取已上传的音频...' },
   { id: 'transcribing', label: 'AI 转录', detail: '语音识别引擎正在将音频转为文字...' },
   { id: 'analyzing', label: 'LLM 剧本分析', detail: '大语言模型正在分析转录文本，提取精彩片段...' },
-  { id: 'clipping', label: '生成切片', detail: '正在使用 FFmpeg 逐段精确裁剪视频...' },
-  { id: 'uploading', label: '云端同步', detail: '正在将切片上传至云存储...' },
+  { id: 'saving_results', label: '保存片段', detail: '正在保存片段时间和元数据...' },
 ];
 
 function formatEta(seconds: number): string {
@@ -36,7 +35,7 @@ export default function ProgressBar({ progress, message, status, startedAt }: Pr
 
   // 计时器：每秒更新已用时间
   useEffect(() => {
-    if (!startedAt || startedAt <= 0 || ['done', 'failed'].includes(status)) {
+    if (!startedAt || startedAt <= 0 || ['completed', 'failed'].includes(status)) {
       if (timerRef.current) clearInterval(timerRef.current);
       return;
     }
@@ -51,7 +50,7 @@ export default function ProgressBar({ progress, message, status, startedAt }: Pr
 
   // 当前步骤索引
   let currentStepIndex = 0;
-  if (status === 'done') currentStepIndex = STEPS.length;
+  if (status === 'completed') currentStepIndex = STEPS.length;
   else if (status === 'failed') currentStepIndex = -1;
   else {
     const foundIndex = STEPS.findIndex(s => s.id === status);
@@ -59,7 +58,7 @@ export default function ProgressBar({ progress, message, status, startedAt }: Pr
   }
 
   const isFailed = status === 'failed';
-  const isDone = status === 'done';
+  const isDone = status === 'completed';
   const isProcessing = !isFailed && !isDone;
 
   // ETA 计算

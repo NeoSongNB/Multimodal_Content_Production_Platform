@@ -18,6 +18,8 @@ load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 # ── 导入 ORM 模型（确保 autogenerate 能检测到所有表） ──
 from app.db import Base
+from app.assets import models as asset_models  # noqa: F401
+from app.content import models as content_models  # noqa: F401
 from app.models.database import Clip, Task  # noqa: F401
 
 config = context.config

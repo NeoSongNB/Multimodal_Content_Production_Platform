@@ -1,9 +1,14 @@
-"""Speech transcription service — Groq Whisper ASR."""
+"""Timestamped speech transcription for Doubao Voice and Groq Whisper."""
 
+import asyncio
+import base64
 import logging
 import os
 import subprocess
 from abc import ABC, abstractmethod
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import httpx
 
@@ -35,6 +40,7 @@ def _split_audio(
     audio_path: str,
     chunk_seconds: int,
     known_duration: float | None = None,
+    chunk_dir: str | None = None,
 ) -> list[tuple[str, float]]:
     """
     Split long audio into multiple chunks.
@@ -52,6 +58,8 @@ def _split_audio(
     )
 
     base, ext = os.path.splitext(audio_path)
+    if chunk_dir:
+        base = os.path.join(chunk_dir, os.path.basename(base))
     chunks: list[tuple[str, float]] = []
     start = 0.0
 
@@ -177,28 +185,92 @@ class GroqASRTranscriber(BaseTranscriber):
         if audio_duration:
             logger.info("Groq ASR using known audio duration from task metadata: %.1fs", audio_duration)
 
-        chunks = _split_audio(audio_path, chunk_seconds, known_duration=audio_duration)
-        logger.info("Audio split into %s chunk(s) for Groq ASR", len(chunks))
-
         all_segments = []
-        for index, (chunk_path, offset) in enumerate(chunks, start=1):
-            logger.info("Groq transcribing chunk %s/%s (offset=%.0fs)", index, len(chunks), offset)
-            segments = await self._transcribe_single(chunk_path)
+        with TemporaryDirectory(prefix="slice-asr-") as chunk_dir:
+            chunks = await asyncio.to_thread(_split_audio, audio_path, chunk_seconds, audio_duration, chunk_dir)
+            logger.info("Audio split into %s chunk(s) for Groq ASR", len(chunks))
+            for index, (chunk_path, offset) in enumerate(chunks, start=1):
+                logger.info("Groq transcribing chunk %s/%s (offset=%.0fs)", index, len(chunks), offset)
+                for attempt in range(3):
+                    try:
+                        segments = await self._transcribe_single(chunk_path)
+                        break
+                    except (httpx.TimeoutException, httpx.NetworkError):
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(2 ** attempt)
 
-            for seg in segments:
-                seg["start"] += offset
-                seg["end"] += offset
-
-            all_segments.extend(segments)
-
-            if chunk_path != audio_path and os.path.exists(chunk_path):
-                os.remove(chunk_path)
+                for seg in segments:
+                    seg["start"] += offset
+                    seg["end"] += offset
+                all_segments.extend(segments)
 
         all_segments.sort(key=lambda item: item["start"])
         logger.info("Groq ASR total: %s segments from %s", len(all_segments), audio_path)
         return all_segments
 
 
+class DoubaoASRTranscriber(BaseTranscriber):
+    TRANSCRIPTION_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
+    RESOURCE_ID = "volc.bigasr.auc_turbo"
+
+    async def _transcribe_chunk(self, client, path, api_key):
+        audio = Path(path)
+        if audio.stat().st_size >= 100_000_000:
+            raise RuntimeError("豆包语音识别单段音频需要小于 100 MB")
+        binary = await asyncio.to_thread(audio.read_bytes)
+        audio_format = audio.suffix.lower().lstrip(".")
+        if audio_format not in {"mp3", "wav", "m4a", "aac", "ogg", "opus"}:
+            raise RuntimeError("不支持该音频文件格式")
+        response = await client.post(
+            self.TRANSCRIPTION_URL,
+            headers={
+                "X-Api-Key": api_key, "X-Api-Resource-Id": self.RESOURCE_ID,
+                "X-Api-Request-Id": str(uuid4()), "X-Api-Sequence": "-1",
+            },
+            json={
+                "audio": {
+                    "data": base64.b64encode(binary).decode("ascii"),
+                    "format": "ogg" if audio_format == "opus" else audio_format,
+                },
+                "request": {"model_name": "bigmodel", "show_utterances": True},
+            },
+        )
+        status = response.headers.get("X-Api-Status-Code", "")
+        if status == "20000003" and response.is_success:
+            return []
+        if not response.is_success or status != "20000000":
+            code = status if status.isascii() and status.isdigit() and len(status) == 8 else "unknown"
+            raise RuntimeError(f"豆包语音识别失败（HTTP {response.status_code}，服务码 {code}）")
+        segments = []
+        for utterance in response.json().get("result", {}).get("utterances", []):
+            text = utterance["text"].strip()
+            if text:
+                segments.append({
+                    "start": utterance["start_time"] / 1000,
+                    "end": utterance["end_time"] / 1000,
+                    "text": text,
+                })
+        return segments
+
+    async def transcribe(self, audio_path: str, audio_duration: float | None = None) -> list[dict]:
+        key = settings.volc_asr_api_key.strip()
+        if not key:
+            raise RuntimeError("请配置豆包语音 VOLC_ASR_API_KEY")
+        chunk_seconds = min(110, max(1, settings.volc_asr_chunk_minutes)) * 60
+        segments = []
+        with TemporaryDirectory(prefix="slice-asr-") as chunk_dir:
+            chunks = await asyncio.to_thread(_split_audio, audio_path, chunk_seconds, audio_duration, chunk_dir)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as client:
+                for filename, offset in chunks:
+                    for segment in await self._transcribe_chunk(client, filename, key):
+                        segments.append({
+                            **segment, "start": segment["start"] + offset, "end": segment["end"] + offset,
+                        })
+        return sorted(segments, key=lambda item: item["start"])
+
+
 def get_transcriber() -> BaseTranscriber:
-    """Return the Groq ASR transcriber."""
+    if settings.speech_provider == "volcengine":
+        return DoubaoASRTranscriber()
     return GroqASRTranscriber()

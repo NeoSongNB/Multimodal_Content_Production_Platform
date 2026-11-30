@@ -6,7 +6,7 @@ type TaskDetailRequiredFields = Pick<
 >;
 
 type TaskDetailOptionalFields = Partial<
-  Pick<TaskDetail, 'video_oss_key' | 'video_duration' | 'video_start_offset' | 'error_message' | 'clips'>
+  Pick<TaskDetail, 'scene_mode' | 'video_oss_key' | 'video_duration' | 'video_start_offset' | 'error_message' | 'clips'>
 >;
 
 export type TaskDetailResponseInput = TaskDetailRequiredFields & TaskDetailOptionalFields;
@@ -14,6 +14,7 @@ export type TaskDetailResponseInput = TaskDetailRequiredFields & TaskDetailOptio
 export function normalizeTaskDetailResponse(task: TaskDetailResponseInput): TaskDetail {
   return {
     ...task,
+    scene_mode: task.scene_mode ?? 'livestream',
     video_oss_key: task.video_oss_key ?? '',
     video_duration: task.video_duration ?? null,
     video_start_offset: task.video_start_offset ?? 0,

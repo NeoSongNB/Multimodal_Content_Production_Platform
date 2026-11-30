@@ -53,6 +53,8 @@ export interface TaskClip {
   duration: number;
   virality_score: number;
   suggested_caption: string;
+  tags?: string[];
+  is_selected?: boolean;
   oss_key?: string | null;
   download_url?: string | null;
   viral_titles?: string[] | null;

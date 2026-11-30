@@ -57,7 +57,7 @@ export function summarizeLocalClipExport(result: {
     return `已成功导出 ${result.succeeded} 段，失败 ${result.failed.length} 段`;
   }
 
-  return '切片完成！已下载 ZIP 文件';
+  return '切片完成，文件已下载';
 }
 
 function sanitizeClipTitle(title: string): string {

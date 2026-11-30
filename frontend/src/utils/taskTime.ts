@@ -19,3 +19,9 @@ export function formatTaskDuration(durationSeconds: number | null | undefined): 
 
   return `${minutes}:${seconds.toString().padStart(2, '0')}`;
 }
+
+export function formatCreatedAt(value: string | undefined): string {
+  if (!value) return '—';
+  const timestamp = new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : value + 'Z');
+  return Number.isNaN(timestamp.getTime()) ? '—' : timestamp.toLocaleString('zh-CN');
+}
