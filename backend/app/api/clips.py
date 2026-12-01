@@ -12,6 +12,7 @@ from app.api.tasks import owned_task
 from app.db import get_db
 from app.models.database import Clip, Task
 from app.models.schemas import ClipResponse
+from app.services.supplemental_clips import is_cuttable_clip
 
 router = APIRouter(prefix="/api/v1", tags=["clips"])
 
@@ -40,9 +41,10 @@ async def owned_clip(db, clip_id: UUID, owner: UUID):
 @router.get("/video-tasks/{task_id}/clips", response_model=list[ClipResponse])
 async def list_clips(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     await owned_task(db, task_id, owner)
-    return list(await db.scalars(
+    clips = await db.scalars(
         select(Clip).where(Clip.task_id == task_id).order_by(Clip.clip_index)
-    ))
+    )
+    return [clip for clip in clips if is_cuttable_clip(clip)]
 
 
 @router.patch("/video-tasks/{task_id}/clips/selection", response_model=list[ClipResponse])
@@ -55,6 +57,9 @@ async def select_clips(task_id: UUID, data: ClipSelection, owner: UUID = Depends
     if len(clips) != len(ids):
         await db.rollback()
         raise HTTPException(404, "选择中包含无效片段")
+    if data.selected and any(not is_cuttable_clip(clip) for clip in clips):
+        await db.rollback()
+        raise HTTPException(409, "没有转录文字的候选外片段会跳过裁切")
     await db.commit()
     return sorted(clips, key=lambda clip: clip.clip_index)
 
@@ -67,6 +72,8 @@ async def get_clip(clip_id: UUID, owner: UUID = Depends(current_owner), db=Depen
 @router.patch("/clips/{clip_id}", response_model=ClipResponse)
 async def update_clip(clip_id: UUID, data: ClipUpdate, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     clip = await owned_clip(db, clip_id, owner)
+    if data.is_selected and not is_cuttable_clip(clip):
+        raise HTTPException(409, "没有转录文字的候选外片段会跳过裁切")
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(clip, field, value)
     await db.commit()

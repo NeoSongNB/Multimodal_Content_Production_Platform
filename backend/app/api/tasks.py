@@ -18,7 +18,7 @@ from app.assets.models import Asset, AssetRelation
 from app.db import async_session, get_db
 from app.models.database import AudioUpload, Clip, Task
 from app.models.schemas import ClipResponse, TaskListItem, TaskResponse
-from app.services.supplemental_clips import supplemental_clips
+from app.services.supplemental_clips import is_cuttable_clip, supplemental_clips, supplemental_ranges
 
 router = APIRouter(prefix="/api/v1/video-tasks", tags=["video-tasks"])
 ACTIVE = {"pending", "processing", "transcribing", "analyzing", "saving_results"}
@@ -60,6 +60,10 @@ def public_status(status: str) -> str:
 def task_detail(task):
     response = TaskResponse.model_validate(task)
     response.status = public_status(response.status)
+    if response.status == "completed":
+        candidates = [clip for clip in task.clips if not clip.is_supplemental]
+        response.skipped_supplemental_count = sum(not text for _, _, text in supplemental_ranges(task, candidates))
+    response.clips = [clip for clip in response.clips if is_cuttable_clip(clip)]
     return response
 
 
@@ -149,7 +153,7 @@ async def ensure_supplemental_clips(task_id: UUID, owner: UUID = Depends(current
         raise HTTPException(409, "任务尚未完成")
     existing = [clip for clip in task.clips if clip.is_supplemental]
     if existing:
-        return existing
+        return [clip for clip in existing if is_cuttable_clip(clip)]
     extra_clips = supplemental_clips(task, task.clips)
     if extra_clips:
         db.add_all(extra_clips)

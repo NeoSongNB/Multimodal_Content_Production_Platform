@@ -352,6 +352,9 @@ export default function TaskDetailPage() {
           <div className="section-heading"><h2>裁切与归档</h2><StudioIcon name="download" /></div>
           <div className="work-body form-stack">
             <p>已选 <strong>{selectedClips.length}</strong> 个片段。裁切后的成品自动保存到素材中心。</p>
+            {Boolean(task.skipped_supplemental_count) && <p className="muted">
+              有 {task.skipped_supplemental_count} 段候选外时间没有转录文字，裁切时会跳过。
+            </p>}
             <button className="btn-primary" disabled={!selectedClips.length || savingSelection || exporting || archiving} onClick={() => {
               setExportMessage(''); setExportOpen(true);
             }}>裁切并保存到素材中心</button>

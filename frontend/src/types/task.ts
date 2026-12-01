@@ -31,4 +31,5 @@ export interface TaskDetail extends TaskListItem {
   error_message: string | null;
   updated_at: string;
   clips: TaskClip[];
+  skipped_supplemental_count?: number;
 }

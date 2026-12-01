@@ -3,12 +3,18 @@
 from math import isfinite
 
 from app.models.database import Clip, Task
+from app.models.schemas import ClipResponse
 
 # The browser passes millisecond-precision start and duration to FFmpeg.
 MIN_DURATION = 0.001
 
 
-def supplemental_clips(task: Task, candidates: list[Clip]) -> list[Clip]:
+def is_cuttable_clip(clip: Clip | ClipResponse) -> bool:
+    # Supplemental summaries come from the transcript and cannot be edited.
+    return not clip.is_supplemental or bool(clip.summary.strip())
+
+
+def supplemental_ranges(task: Task, candidates: list[Clip]) -> list[tuple[float, float, str]]:
     offset = task.video_start_offset or 0.0
     start = offset if offset > 1 else 0.0
     transcript = task.transcript_json or []
@@ -36,15 +42,28 @@ def supplemental_clips(task: Task, candidates: list[Clip]) -> list[Clip]:
     if end - cursor >= MIN_DURATION:
         gaps.append((cursor, end))
 
+    return [
+        (
+            left,
+            right,
+            " ".join(
+                line["text"].strip() for line in transcript
+                if line["start"] < right and left < line["end"] and line["text"].strip()
+            )[:180],
+        )
+        for left, right in gaps
+    ]
+
+
+def supplemental_clips(task: Task, candidates: list[Clip]) -> list[Clip]:
+    transcribed = [(left, right, text) for left, right, text in supplemental_ranges(task, candidates) if text]
     last_index = max((clip.clip_index for clip in candidates), default=0)
     return [
         Clip(
             task_id=task.id,
             clip_index=last_index + position,
             title=f"候选外片段 {position}",
-            summary=" ".join(
-                line["text"] for line in transcript if line["start"] < right and left < line["end"]
-            )[:180],
+            summary=text,
             clip_type="候选外片段",
             start_time=left,
             end_time=right,
@@ -53,5 +72,5 @@ def supplemental_clips(task: Task, candidates: list[Clip]) -> list[Clip]:
             is_supplemental=True,
             is_selected=False,
         )
-        for position, (left, right) in enumerate(gaps, start=1)
+        for position, (left, right, text) in enumerate(transcribed, start=1)
     ]

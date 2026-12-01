@@ -61,6 +61,7 @@ class TaskResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     clips: list[ClipResponse] = Field(default_factory=list)
+    skipped_supplemental_count: int = 0
 
     model_config = {"from_attributes": True}
 
