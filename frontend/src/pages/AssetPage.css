@@ -1,0 +1,29 @@
+.asset-folder-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr));
+  gap: .75rem;
+}
+
+.asset-browser { container-type: inline-size; }
+
+.asset-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .75rem;
+}
+
+@container (min-width: 34rem) {
+  .asset-preview-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@container (min-width: 50rem) {
+  .asset-preview-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
+}
+
+@container (min-width: 65rem) {
+  .asset-preview-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+
+@container (min-width: 80rem) {
+  .asset-preview-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
