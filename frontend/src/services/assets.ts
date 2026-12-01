@@ -50,8 +50,8 @@ export async function getAsset(id: string) {
   return (await api.get<AssetDetail>('/assets/' + id)).data;
 }
 
-export async function getAssetUrl(id: string, download = false) {
-  return (await api.get<{ url: string }>(['/assets', id, download ? 'download' : 'preview'].join('/'))).data.url;
+export async function getAssetUrl(id: string, download = false, signal?: AbortSignal) {
+  return (await api.get<{ url: string }>(['/assets', id, download ? 'download' : 'preview'].join('/'), { signal })).data.url;
 }
 
 export async function folders() {

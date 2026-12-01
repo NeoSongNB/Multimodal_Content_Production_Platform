@@ -16,10 +16,30 @@ function folderLabel(folder: AssetFolder, all: AssetFolder[]): string {
 }
 
 function AssetInspector({ asset, tree, onChange }: { asset: AssetDetail; tree: AssetFolder[]; onChange: () => void }) {
-  const [url, setUrl] = useState('');
+  const [preview, setPreview] = useState<{ url: string } | { error: string }>();
+  const [previewAttempt, setPreviewAttempt] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const navigate = useNavigate();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void getAssetUrl(asset.id, false, controller.signal).then((url) => {
+      if (!controller.signal.aborted) setPreview({ url });
+    }).catch((e) => {
+      if (!controller.signal.aborted) setPreview({ error: assetError(e) });
+    });
+    return () => controller.abort();
+  }, [asset.id, previewAttempt]);
+
+  function retryPreview() {
+    setPreview(undefined);
+    setPreviewAttempt((attempt) => attempt + 1);
+  }
+
+  function previewFailed() {
+    setPreview({ error: '预览加载失败，请重试。' });
+  }
 
   async function action(work: () => Promise<unknown>) {
     setError('');
@@ -54,15 +74,16 @@ function AssetInspector({ asset, tree, onChange }: { asset: AssetDetail; tree: A
       <Link to="/assets" className="shrink-0 text-sm text-violet-700">关闭</Link>
     </div>
     <div className="aspect-video overflow-hidden rounded-lg bg-slate-100">
-      {url ? asset.media_type === 'video' ?
-        <video className="h-full w-full" controls crossOrigin="anonymous" src={url} onError={() => setError('预览已失效，请重新获取链接')} />
-        : <img className="h-full w-full object-contain" crossOrigin="anonymous" src={url} alt={asset.title || asset.filename} onError={() => setError('预览已失效，请重新获取链接')} />
-        : <div className="grid h-full place-items-center text-slate-600">预览{asset.media_type === 'video' ? '视频' : '图片'}</div>}
+      {!preview ? <p className="grid h-full place-items-center text-slate-600" role="status">正在加载预览…</p>
+        : 'error' in preview ? <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
+          <p role="alert" className="text-sm text-slate-600">{preview.error}</p>
+          <button type="button" className={button} onClick={retryPreview}>重试预览</button>
+        </div>
+          : asset.media_type === 'video' ?
+            <video className="h-full w-full" controls preload="metadata" crossOrigin="anonymous" src={preview.url} onError={previewFailed} />
+            : <img className="h-full w-full object-contain" crossOrigin="anonymous" src={preview.url} alt={asset.title || asset.filename} onError={previewFailed} />}
     </div>
     <div className="flex flex-wrap gap-2">
-      <button className={button} disabled={busy} onClick={() => void action(async () => setUrl(await getAssetUrl(asset.id)))}>
-        {url ? '刷新预览链接' : '打开预览'}
-      </button>
       <button className={button} disabled={busy} onClick={() => void action(async () => {
         const link = document.createElement('a');
         link.href = await getAssetUrl(asset.id, true);
