@@ -1,6 +1,6 @@
 import axios from 'axios';
 
-import type { EditingGuide, TaskClip, TaskDetail, TaskListItem } from '../types/task';
+import type { TaskClip, TaskDetail, TaskListItem } from '../types/task';
 import { normalizeTaskDetailResponse } from '../utils/taskApi';
 
 import { bearerToken, rejectBearer, setSessionToken } from './session';
@@ -118,18 +118,8 @@ export async function saveClipSelection(taskId: string, clipIds: string[], selec
   return data;
 }
 
-export async function saveClip(clipId: string, values: Pick<TaskClip, 'title' | 'suggested_caption' | 'tags'>) {
+export async function saveClip(clipId: string, values: Pick<TaskClip, 'title' | 'tags'>) {
   const { data } = await api.patch<TaskClip>(`/clips/${clipId}`, values);
-  return data;
-}
-
-export async function generateViralTitles(clipId: string) {
-  const { data } = await api.post<{ clip_id: string; titles: string[] }>(`/clips/${clipId}/title-variants`, null, { timeout: 30000 });
-  return data;
-}
-
-export async function generateEditingGuide(clipId: string) {
-  const { data } = await api.post<{ clip_id: string; editing_guide: EditingGuide }>(`/clips/${clipId}/editing-guide`, null, { timeout: 45000 });
   return data;
 }
 

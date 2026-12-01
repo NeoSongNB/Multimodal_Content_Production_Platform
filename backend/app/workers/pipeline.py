@@ -82,7 +82,7 @@ async def run_video_pipeline(task_id: str):
                     start_time=plan["start_time"], end_time=plan["end_time"],
                     duration=plan["end_time"] - plan["start_time"],
                     virality_score=plan.get("virality_score", 5),
-                    suggested_caption=plan.get("suggested_caption", ""), tags=plan.get("tags", []),
+                    tags=plan.get("tags", []),
                 )
                 for index, plan in enumerate(plans)
             ]

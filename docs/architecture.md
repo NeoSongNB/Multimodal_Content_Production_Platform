@@ -116,7 +116,7 @@
 | --- | --- | --- |
 | `api/upload.py` | 接收视频或浏览器提取后的音频 | 保留音频上传能力，统一返回 upload_id |
 | `api/tasks.py` | 创建、列表、详情、重试、删除、SSE | 保留任务管理主体，增加用户隔离和统一 API |
-| `api/clips.py` | Clip 查询、标题生成等 | 保留 Clip 查询和标题候选生成 |
+| `api/clips.py` | Clip 查询、编辑与选择 | 保存片段标题、标签和勾选状态 |
 | `services/task_runner.py` | 进程内 asyncio Worker | 保留任务调度机制 |
 | `workers/pipeline.py` | 音频 → ASR → LLM → Clip Plans | 保留核心 Pipeline |
 | `services/transcriber.py` | Groq Whisper 转录、长音频处理 | 保留 |
@@ -460,7 +460,7 @@ flowchart TD
 -   根据转录内容推荐可独立观看的片段，以表达和主题的自然边界切分。
 -   将带时间戳的转录文本分批交给 LLM。
 -   识别值得保留的精彩片段。
--   输出标题、摘要、类型、起止时间、推荐文案、传播价值分数等。
+-   输出标题、摘要、类型、起止时间和传播价值分数等。
 -   对时间范围进行校验、对齐和重叠去重。
 -   将 Clip Plans 保存到 `clips` 表。
 
@@ -924,13 +924,10 @@ flowchart TD
 | GET | `/video-tasks/{task_id}/clips` | 获取任务的 Clip 列表 |
 | PATCH | `/video-tasks/{task_id}/clips/selection` | 批量保存 Clip 选择状态 |
 | GET | `/clips/{clip_id}` | 获取 Clip 详情 |
-| PATCH | `/clips/{clip_id}` | 修改标题、文案、标签等 |
-| POST | `/clips/{clip_id}/title-variants` | 生成候选标题 |
+| PATCH | `/clips/{clip_id}` | 修改标题、标签和勾选状态 |
 
 说明：
 
--   `title-variants` 是对 Project 5 现有爆款标题生成能力的保留和接口统一。
--   不迁移原有 `editing-guide` 作为核心能力，因为本项目不负责实际视频编辑。
 -   浏览器裁剪完成后的 MP4 不通过视频任务接口保存，而是走素材中心上传接口。
 
 #### C. 内容生产工作流（选题、文章、视觉和图片）
@@ -1085,7 +1082,6 @@ Clip 响应：
   "end_time": 185.0,
   "duration": 64.5,
   "virality_score": 8,
-  "suggested_caption": "用一分钟讲清楚分布式锁",
   "tags": ["Redis", "分布式锁"],
   "is_selected": false,
   "exported_asset_id": null
@@ -1118,32 +1114,12 @@ Clip 响应：
 ```json
 {
   "title": "新的片段标题",
-  "suggested_caption": "新的推荐文案",
   "tags": ["AI", "Agent"],
   "is_selected": true
 }
 ```
 
-#### 7. 生成候选标题
-
-`POST /api/v1/clips/{clip_id}/title-variants`
-
-请求体可以为空。
-
-响应：
-
-```json
-{
-  "clip_id": "uuid",
-  "titles": [
-    "标题候选一",
-    "标题候选二",
-    "标题候选三"
-  ]
-}
-```
-
-#### 8. 订阅任务进度
+#### 7. 订阅任务进度
 
 `GET /api/v1/video-tasks/{task_id}/events`
 
@@ -1316,7 +1292,6 @@ data: {"status":"completed","progress":100,"message":"分析完成"}
 -   `end_time`
 -   `duration`
 -   `virality_score`
--   `suggested_caption`
 -   `tags`
 -   `is_selected`
 -   `created_at`
@@ -1919,8 +1894,6 @@ backend/
 | `PATCH /api/tasks/{id}/rename` | `PATCH /api/v1/video-tasks/{id}` | 合并到资源更新接口 |
 | `DELETE /api/tasks/{id}` | `DELETE /api/v1/video-tasks/{id}` | 改为软删除 |
 | `GET /api/tasks/{id}/clips` | `GET /api/v1/video-tasks/{id}/clips` | 保留 |
-| `POST /api/clips/{id}/viral-titles` | `POST /api/v1/clips/{id}/title-variants` | 保留标题候选能力 |
-| `POST /api/clips/{id}/editing-guide` | 不作为核心接口迁移 | 当前项目不负责实际视频编辑 |
 
 Project 5 的 `export.py` 当前没有实际后端视频导出路由，因此新项目不应设计一个"后端裁剪视频"的接口。
 

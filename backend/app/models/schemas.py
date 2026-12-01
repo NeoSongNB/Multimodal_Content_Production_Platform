@@ -37,14 +37,11 @@ class ClipResponse(BaseModel):
     end_time: float
     duration: float
     virality_score: int
-    suggested_caption: str
     tags: list[str] = Field(default_factory=list)
     is_selected: bool = False
     is_supplemental: bool = False
     file_key: str | None = None
     download_url: str | None = None
-    viral_titles: list[str] | None = None
-    editing_guide: dict | None = None
 
     model_config = {"from_attributes": True}
 
@@ -91,17 +88,3 @@ class ProgressEvent(BaseModel):
     # 仅当 status == 'pending' 时有意义：表示前面还有多少个更早的 pending 任务
     # 0 = 下一个就轮到我；None = 任务已开跑，不需要排队信息
     queue_position: int | None = None
-
-
-class ViralTitlesResponse(BaseModel):
-    """爆款标题推荐响应"""
-
-    clip_id: str
-    viral_titles: list[str]
-
-
-class EditingGuideResponse(BaseModel):
-    """剪辑思路响应"""
-
-    clip_id: str
-    editing_guide: dict

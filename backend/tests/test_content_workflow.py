@@ -257,7 +257,6 @@ async def test_clip_lookup_uses_owner_and_task_without_mp4():
             end_time=2.0,
             duration=1.0,
             virality_score=90,
-            suggested_caption="文案",
         )
         session.add_all([person, task, clip])
         session.commit()

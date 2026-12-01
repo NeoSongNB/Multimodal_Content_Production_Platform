@@ -74,7 +74,7 @@ async def clip_for(sessions, owner):
     async with sessions() as db:
         task = Task(id=uuid4(), owner_id=owner, status="completed", video_filename="demo.mp4", source_path="")
         clip = Clip(id=uuid4(), task_id=task.id, clip_index=1, title="示例片段", summary="讲解可信来源",
-                    clip_type="summary", start_time=2, end_time=6, duration=4, virality_score=80, suggested_caption="")
+                    clip_type="summary", start_time=2, end_time=6, duration=4, virality_score=80)
         db.add_all([task, clip])
         await db.commit()
         return str(task.id), str(clip.id)

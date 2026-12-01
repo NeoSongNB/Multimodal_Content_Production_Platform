@@ -94,13 +94,10 @@ class Clip(Base):
     end_time: Mapped[float] = mapped_column(Float)
     duration: Mapped[float] = mapped_column(Float)
     virality_score: Mapped[int] = mapped_column(Integer)
-    suggested_caption: Mapped[str] = mapped_column(Text)
     tags: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
     is_selected: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     is_supplemental: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     file_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    viral_titles: Mapped[list | None] = mapped_column(JSON, nullable=True)
-    editing_guide: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     task: Mapped["Task"] = relationship(back_populates="clips")

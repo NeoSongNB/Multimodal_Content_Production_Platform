@@ -1,8 +1,7 @@
 import { useState, type FormEvent } from 'react';
-import type { TaskClip, EditingGuide } from '../types/task';
+import type { TaskClip } from '../types/task';
 import { formatClipTime, getClipDisplayRange } from '../utils/clipTime';
-import { generateViralTitles, generateEditingGuide, saveClip } from '../services/api';
-import EditingGuideModal from './EditingGuideModal';
+import { saveClip } from '../services/api';
 
 export type ClipItemProps = TaskClip;
 
@@ -17,23 +16,6 @@ export default function ClipCard({
   videoStartOffset = 0,
   onSaved,
 }: ClipCardProps) {
-  // 爆款标题状态
-  const [viralTitles, setViralTitles] = useState<string[] | null>(
-    clip.viral_titles || null,
-  );
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [showTitles, setShowTitles] = useState(!!clip.viral_titles?.length);
-  const [genError, setGenError] = useState('');
-
-  // 剪辑思路状态
-  const [editingGuide, setEditingGuide] = useState<EditingGuide | null>(
-    (clip.editing_guide as EditingGuide) || null,
-  );
-  const [isGeneratingGuide, setIsGeneratingGuide] = useState(false);
-  const [showGuide, setShowGuide] = useState(!!clip.editing_guide);
-  const [guideError, setGuideError] = useState('');
-  const [guideModalOpen, setGuideModalOpen] = useState(false);
-
   const displayRange = getClipDisplayRange({
     startTime: clip.start_time,
     endTime: clip.end_time,
@@ -42,58 +24,6 @@ export default function ClipCard({
   });
   const copyableTimeRange =
     `${formatClipTime(displayRange.startTime)} - ${formatClipTime(displayRange.endTime)}`;
-
-  const handleCopyCaption = () => {
-    navigator.clipboard.writeText(clip.suggested_caption).then(() => {
-      const btn = document.getElementById(`copy-btn-${clip.id}`);
-      if (btn) {
-        const original = btn.innerText;
-        btn.innerText = '已复制!';
-        setTimeout(() => { btn.innerText = original; }, 2000);
-      }
-    });
-  };
-
-  const handleGenerateViralTitles = async () => {
-    setIsGenerating(true);
-    setGenError('');
-    try {
-      const result = await generateViralTitles(clip.id);
-      setViralTitles(result.titles);
-      setShowTitles(true);
-    } catch (err) {
-      console.error('生成爆款标题失败', err);
-      setGenError('生成失败，请重试');
-    } finally {
-      setIsGenerating(false);
-    }
-  };
-
-  const handleCopyTitle = (title: string, index: number) => {
-    navigator.clipboard.writeText(title).then(() => {
-      const btn = document.getElementById(`viral-copy-${clip.id}-${index}`);
-      if (btn) {
-        btn.innerText = '已复制';
-        setTimeout(() => { btn.innerText = '复制'; }, 1500);
-      }
-    });
-  };
-
-  const handleGenerateGuide = async () => {
-    setIsGeneratingGuide(true);
-    setGuideError('');
-    try {
-      const result = await generateEditingGuide(clip.id);
-      setEditingGuide(result.editing_guide);
-      setShowGuide(true);
-      setGuideModalOpen(true);
-    } catch (err) {
-      console.error('生成剪辑思路失败', err);
-      setGuideError('生成失败，请重试');
-    } finally {
-      setIsGeneratingGuide(false);
-    }
-  };
 
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -107,7 +37,6 @@ export default function ClipCard({
     try {
       const updated = await saveClip(clip.id, {
         title: String(fields.get('title')).trim(),
-        suggested_caption: String(fields.get('caption')),
         tags: String(fields.get('tags')).split(/[,，]/).map(tag => tag.trim()).filter(Boolean),
       });
       onSaved?.(updated);
@@ -133,7 +62,6 @@ export default function ClipCard({
         {editing && (
           <form onSubmit={submitClip} className="flex flex-col gap-2 mt-2">
             <label>标题<input name="title" defaultValue={clip.title} required maxLength={200} className="block w-full bg-slate-100 rounded px-2" /></label>
-            <label>推荐文案<textarea name="caption" defaultValue={clip.suggested_caption} maxLength={10000} className="block w-full bg-slate-100 rounded px-2" /></label>
             <label>标签（逗号分隔）<input name="tags" defaultValue={clip.tags?.join(', ')} className="block w-full bg-slate-100 rounded px-2" /></label>
             {editError && <p role="alert">{editError}</p>}
             <button className="btn-primary" disabled={saving}>保存片段</button>
@@ -207,131 +135,6 @@ export default function ClipCard({
             {clip.summary}
           </p>
         </div>
-
-        {/* 推荐文案 */}
-        <div className="bg-slate-50 rounded-lg p-3 mb-4 group relative border border-slate-200">
-          <div className="flex justify-between items-center mb-1">
-            <span className="text-xs text-slate-600">推荐发布文案</span>
-            <button
-              id={`copy-btn-${clip.id}`}
-              onClick={handleCopyCaption}
-              className="text-xs text-indigo-700 hover:text-indigo-700 opacity-0 group-hover:opacity-100 transition-opacity"
-            >
-              复制
-            </button>
-          </div>
-          <p className="text-xs text-slate-700 italic">
-            "{clip.suggested_caption}"
-          </p>
-        </div>
-
-        {/* 🔥 爆款标题推荐区域 */}
-        <div className="mb-4">
-          {!showTitles ? (
-            <button
-              onClick={handleGenerateViralTitles}
-              disabled={isGenerating}
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-gradient-to-r from-orange-500/10 to-rose-500/10 border border-orange-500/20 text-orange-800 text-sm font-medium hover:from-orange-500/20 hover:to-rose-500/20 hover:border-orange-500/40 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {isGenerating ? (
-                <>
-                  <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
-                  AI 正在生成爆款标题...
-                </>
-              ) : (
-                <>🔥 生成爆款标题</>
-              )}
-            </button>
-          ) : (
-            <div className="bg-slate-50 rounded-xl border border-orange-500/20 overflow-hidden">
-              <div className="flex justify-between items-center px-4 py-2.5 border-b border-slate-200">
-                <span className="text-xs font-medium text-orange-700 flex items-center gap-1.5">
-                  🔥 爆款标题推荐
-                </span>
-                <button
-                  onClick={handleGenerateViralTitles}
-                  disabled={isGenerating}
-                  className="text-xs text-slate-600 hover:text-orange-800 transition-colors flex items-center gap-1 disabled:opacity-50"
-                >
-                  {isGenerating ? (
-                    <>
-                      <svg className="animate-spin h-3 w-3" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
-                      生成中
-                    </>
-                  ) : (
-                    <>🔄 换一批</>
-                  )}
-                </button>
-              </div>
-              <div className="divide-y divide-slate-800/50">
-                {viralTitles?.map((title, index) => (
-                  <div
-                    key={index}
-                    className="flex items-center justify-between px-4 py-2 group/title hover:bg-slate-50 transition-colors"
-                  >
-                    <span className="text-sm text-slate-800 flex-1 mr-3">
-                      <span className="text-orange-700 text-xs mr-2 font-mono">{index + 1}.</span>
-                      {title}
-                    </span>
-                    <button
-                      id={`viral-copy-${clip.id}-${index}`}
-                      onClick={() => handleCopyTitle(title, index)}
-                      className="text-xs text-slate-500 hover:text-orange-800 opacity-0 group-hover/title:opacity-100 transition-all shrink-0 px-2 py-0.5 rounded hover:bg-orange-500/10"
-                    >
-                      复制
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          {genError && (
-            <p className="text-xs text-red-700 mt-2 text-center">{genError}</p>
-          )}
-        </div>
-
-        {/* 🎬 剪辑思路区域 */}
-        <div className="mb-5">
-          {!showGuide ? (
-            <button
-              onClick={handleGenerateGuide}
-              disabled={isGeneratingGuide}
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500/10 to-blue-500/10 border border-cyan-500/20 text-cyan-800 text-sm font-medium hover:from-cyan-500/20 hover:to-blue-500/20 hover:border-cyan-500/40 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {isGeneratingGuide ? (
-                <>
-                  <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
-                  AI 正在生成剪辑思路...
-                </>
-              ) : (
-                <>🎬 生成剪辑思路</>
-              )}
-            </button>
-          ) : (
-            <button
-              onClick={() => setGuideModalOpen(true)}
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500/10 to-blue-500/10 border border-cyan-500/30 text-cyan-800 text-sm font-medium hover:from-cyan-500/20 hover:to-blue-500/20 hover:border-cyan-500/40 transition-all"
-            >
-              🎬 查看剪辑思路
-              <span className="text-xs text-cyan-700 ml-1">已生成</span>
-            </button>
-          )}
-          {guideError && (
-            <p className="text-xs text-red-700 mt-2 text-center">{guideError}</p>
-          )}
-        </div>
-
-        {/* 剪辑思路弹窗 */}
-        {editingGuide && (
-          <EditingGuideModal
-            guide={editingGuide}
-            clipTitle={clip.title}
-            isOpen={guideModalOpen}
-            onClose={() => setGuideModalOpen(false)}
-            onRegenerate={handleGenerateGuide}
-            isRegenerating={isGeneratingGuide}
-          />
-        )}
 
         {/* 操作区 */}
         <div className="space-y-2">

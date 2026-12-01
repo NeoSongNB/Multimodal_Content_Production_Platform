@@ -1,17 +1,3 @@
-export interface SpecialEffect {
-  time_point: string;
-  effect: string;
-  reason: string;
-}
-
-export interface EditingGuide {
-  special_effects: SpecialEffect[];
-  music: string;
-  subtitles: string[];
-  rhythm: string;
-  cover: string;
-}
-
 export interface TaskClip {
   id: string;
   clip_index: number;
@@ -22,14 +8,11 @@ export interface TaskClip {
   end_time: number;
   duration: number;
   virality_score: number;
-  suggested_caption: string;
   tags?: string[];
   is_selected?: boolean;
   is_supplemental?: boolean;
   oss_key?: string | null;
   download_url?: string | null;
-  viral_titles?: string[] | null;
-  editing_guide?: EditingGuide | null;
 }
 
 export interface TaskListItem {

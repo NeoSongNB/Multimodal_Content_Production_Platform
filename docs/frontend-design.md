@@ -47,7 +47,7 @@ tags:
 | 页面状态 | 呈现和动作 |
 | --- | --- |
 | 排队、转录、分析或保存结果 | 用服务端状态、`progress` 和 `message` 更新进度。仅在有 `queue_position` 时显示「你前面有 N 个待处理任务」，该值统计本人更早的待处理项。 |
-| 片段已就绪 | 显示时间段、标题、摘要、评分与勾选状态。转录单独按需加载，空结果提供解释。标题、文案、标签可编辑。标题建议、剪辑思路按用户动作生成。起止时间以秒为原值，只做显示格式化。 |
+| 片段已就绪 | 显示时间段、标题、摘要、评分与勾选状态。转录单独按需加载，空结果提供解释。标题和标签可编辑。起止时间以秒为原值，只做显示格式化。 |
 | 任务失败 | 展示错误摘要和「重试」。已保存的转录可单独查看，重试时复用。缺少转录且音频不可用时，提供「重新上传」入口。 |
 | 开始导出 | 先确认服务器已保存的勾选结果，再重选本地原视频。文件名用于提示核对，时长用于校验。展示引擎加载、读取、逐片裁切和打包状态。成功项支持单片 MP4 或批量 ZIP 下载，可中止本地裁切。 |
 | 成品归档（目标） | 从浏览器裁切得到的每个 MP4 单独归档，按 Clip 展示上传、确认、已归档和失败。归档结果成功后显示「查看素材」。归档失败时仍可下载已有本地产物，视频任务仍显示「片段已就绪」。 |
@@ -67,7 +67,7 @@ tags:
 | 改名／重试／删除 | `PATCH /video-tasks/{id}`、`POST /video-tasks/{id}/retry`、`DELETE /video-tasks/{id}` | 改名字段是 `video_filename`。根据服务端状态刷新动作可用性。 |
 | 任务进度 | `GET /video-tasks/{id}/events` | 使用带 Bearer 的 Fetch SSE，识别 `progress`、`completed`、`failed`、`heartbeat`。刷新和重连先读详情，完成后重新获取片段列表。 |
 | 读片段／批量勾选 | `GET /video-tasks/{id}/clips`、`PATCH /video-tasks/{id}/clips/selection`、`GET /clips/{clip_id}` | 批量请求使用 `clip_ids` 和 `selected`，响应合并回当前列表。 |
-| 编辑与生成 | `PATCH /clips/{clip_id}`、`POST /clips/{clip_id}/title-variants`、`POST /clips/{clip_id}/editing-guide` | 编辑字段为 `title`、`suggested_caption`、`tags`，也允许更新 `is_selected`。标题生成接口返回 `titles`，详情字段为 `viral_titles`。剪辑思路读取 `editing_guide`。 |
+| 编辑片段 | `PATCH /clips/{clip_id}` | 支持更新 `title`、`tags` 和 `is_selected`。 |
 
 ## 3. 图文生产工作台
 

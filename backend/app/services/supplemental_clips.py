@@ -50,7 +50,6 @@ def supplemental_clips(task: Task, candidates: list[Clip]) -> list[Clip]:
             end_time=right,
             duration=right - left,
             virality_score=0,
-            suggested_caption="",
             is_supplemental=True,
             is_selected=False,
         )

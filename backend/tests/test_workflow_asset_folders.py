@@ -35,8 +35,7 @@ async def test_video_saves_share_original_source_folder_and_separate_same_minute
         for task_id, clips in zip(task_ids, (clip_ids[:3], clip_ids[3:])):
             db.add_all(
                 Clip(id=clip, task_id=task_id, clip_index=index, title="片段", summary="测试",
-                     clip_type="summary", start_time=0, end_time=1, duration=1, virality_score=80,
-                     suggested_caption="测试字幕")
+                     clip_type="summary", start_time=0, end_time=1, duration=1, virality_score=80)
                 for index, clip in enumerate(clips)
             )
         await db.commit()

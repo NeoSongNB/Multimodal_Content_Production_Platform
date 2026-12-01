@@ -24,7 +24,6 @@ class ClipSelection(BaseModel):
 class ClipUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(default="", min_length=1, max_length=200)
-    suggested_caption: str = Field(default="", max_length=10000)
     tags: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]] = Field(default_factory=list, max_length=30)
     is_selected: bool = False
 
@@ -72,27 +71,3 @@ async def update_clip(clip_id: UUID, data: ClipUpdate, owner: UUID = Depends(cur
         setattr(clip, field, value)
     await db.commit()
     return clip
-
-
-@router.post("/clips/{clip_id}/title-variants")
-async def generate_viral_titles(clip_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
-    from app.services.viral_title_generator import ViralTitleGenerator
-
-    clip = await owned_clip(db, clip_id, owner)
-    context = {field: getattr(clip, field) for field in ("title", "summary", "clip_type", "suggested_caption")}
-    titles = await ViralTitleGenerator().generate(context)
-    clip.viral_titles = titles
-    await db.commit()
-    return {"clip_id": clip_id, "titles": titles}
-
-
-@router.post("/clips/{clip_id}/editing-guide")
-async def generate_editing_guide(clip_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
-    from app.services.editing_guide_generator import EditingGuideGenerator
-
-    clip = await owned_clip(db, clip_id, owner)
-    context = {field: getattr(clip, field) for field in ("title", "summary", "clip_type", "duration")}
-    guide = await EditingGuideGenerator().generate(context)
-    clip.editing_guide = guide
-    await db.commit()
-    return {"clip_id": clip_id, "editing_guide": guide}

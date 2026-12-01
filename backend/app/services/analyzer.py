@@ -22,7 +22,7 @@ _CLIP_PROMPT = """根据下面带时间轴的视频转录，推荐可以独立�
 ## 选段原则
 - 依据转录实际内容选择完整的主题、讲解、演示、问答或叙事段落。按表达自然开始和结束的位置切分，保留理解所需的上下文。
 - 时长由内容决定。简短但完整的内容也值得保留，较长内容可以在自然的主题边界分段。
-- 从转录中选择真实的分句开始及结束时间。片段尽量不重叠，标题、摘要、类型、标签和文案必须与转录相符。
+- 从转录中选择真实的分句开始及结束时间。片段尽量不重叠，标题、摘要、类型和标签必须与转录相符。
 - 只有没有任何足以独立理解的内容时才输出空数组。
 
 ## 输出
@@ -35,8 +35,7 @@ _CLIP_PROMPT = """根据下面带时间轴的视频转录，推荐可以独立�
     "tags": ["片段主题"],
     "type": "片段内容类型",
     "summary": "根据转录概括片段内容",
-    "virality_score": 7,
-    "suggested_caption": "可用于发布的文案"
+    "virality_score": 7
   }}
 ]"""
 
@@ -84,7 +83,7 @@ class ClipAnalyzer:
                     continue
                 score = clip.get("virality_score")
                 clip["virality_score"] = min(10, max(0, int(score))) if type(score) in (int, float) and isfinite(score) else 5
-                for field, limit in (("title", 200), ("summary", 10000), ("type", 50), ("suggested_caption", 10000)):
+                for field, limit in (("title", 200), ("summary", 10000), ("type", 50)):
                     value = clip.get(field)
                     clip[field] = value.strip()[:limit] if isinstance(value, str) else ""
                 clip["title"] = clip["title"] or f"切片 {clip_id_counter}"

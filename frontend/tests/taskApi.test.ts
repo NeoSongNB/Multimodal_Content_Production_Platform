@@ -40,7 +40,6 @@ test('任务详情会保留已有 clips 数据', () => {
         end_time: 24,
         duration: 12,
         virality_score: 9,
-        suggested_caption: '文案',
         download_url: '/api/clips/clip-1/download',
       },
     ],
