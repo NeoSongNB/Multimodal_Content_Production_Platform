@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import ClipCard from '../components/ClipCard';
+import ClipTranscript from '../components/ClipTranscript';
 import LocalClipExportModal from '../components/LocalClipExportModal';
 import StudioIcon from '../components/StudioIcon';
 import VideoStatus from '../components/VideoStatus';
@@ -290,7 +291,7 @@ export default function TaskDetailPage() {
             </div>}
           </div>
           {task.clips.length === 0 ? <div className="empty-state"><StudioIcon name="video" /><h3>本次没有可用片段</h3>
-            <p>可查看右侧的转录结果，或选择其他视频新建任务。</p></div> :
+            <p>可查看下方的转录结果，或选择其他视频新建任务。</p></div> :
             <div className="clip-list">
               {task.clips.map(clip => {
                 const range = getClipDisplayRange({
@@ -345,9 +346,9 @@ export default function TaskDetailPage() {
             <summary>查看转录</summary>
             {transcriptError ? <div><p className="form-error" role="alert">{transcriptError}</p>
               <button className="btn-quiet" onClick={() => { setTranscriptError(''); setTranscriptReload(value => value + 1); }}>重新加载</button></div> :
-              transcript ? transcript.length ? <ol className="transcript">
-                {transcript.map((line, index) => <li key={index}><time>{formatClipTime(Math.max(0, line.start - task.video_start_offset))}</time><p>{line.text}</p></li>)}
-              </ol> : <p>没有可用的转录文本。</p> : <p role="status">正在读取转录…</p>}
+              transcript ? transcript.length ? <ClipTranscript
+                transcript={transcript} clips={task.clips} videoStartOffset={task.video_start_offset}
+              /> : <p>没有可用的转录文本。</p> : <p role="status">正在读取转录…</p>}
           </details>
         </div>
       </section>}

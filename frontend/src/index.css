@@ -172,6 +172,10 @@ progress { width: 100%; height: 10px; }
 .clip-info > details { margin-top: 7px; }
 .clip-info summary { color: #4037b8; font-size: 12px; }
 .clip-info details > .glass-card { margin-top: 8px; }
+.transcript-groups { display: grid; gap: 8px; }
+.transcript-group { border: 1px solid var(--divider); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.transcript-group > summary { cursor: pointer; overflow-wrap: anywhere; }
+.transcript-group > :not(summary) { margin-top: 8px; }
 .transcript { max-height: 300px; overflow-y: auto; display: grid; gap: 8px; padding: 0; list-style: none; }
 .transcript li { border-bottom: 1px solid var(--divider); padding-bottom: 8px; }
 .transcript time { color: #4037b8; font-size: 12px; font-variant-numeric: tabular-nums; }

@@ -1,4 +1,9 @@
+import type { TranscriptSegment } from '../services/api';
+import type { TaskClip } from '../types/task';
+
 const MIN_SIGNIFICANT_OFFSET_SECONDS = 1;
+
+type TranscriptClip = Pick<TaskClip, 'id' | 'title' | 'start_time' | 'end_time' | 'download_url'>;
 
 interface ClipDisplayRangeInput {
   startTime: number;
@@ -43,4 +48,33 @@ export function formatClipTime(seconds: number): string {
   }
 
   return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+export function groupTranscriptByClip(
+  transcript: TranscriptSegment[], clips: TranscriptClip[], videoStartOffset: number,
+) {
+  const lines = transcript.map(({ start, end, text }) => {
+    const range = getClipDisplayRange({ startTime: start, endTime: end, videoStartOffset });
+    return { start: range.startTime, end: range.endTime, text };
+  }).sort((a, b) => a.start - b.start);
+  const assigned = new Set<TranscriptSegment>();
+  const groups = clips.map(clip => ({
+    clip,
+    range: getClipDisplayRange({
+      startTime: clip.start_time, endTime: clip.end_time, videoStartOffset,
+      hasGeneratedClip: Boolean(clip.download_url),
+    }),
+    lines: [] as TranscriptSegment[],
+  })).sort((a, b) => a.range.startTime - b.range.startTime);
+
+  for (const group of groups) {
+    for (const line of lines) {
+      if (Math.max(line.start, group.range.startTime) < Math.min(line.end, group.range.endTime)) {
+        group.lines.push(line);
+        assigned.add(line);
+      }
+    }
+  }
+
+  return { groups, unassigned: lines.filter(line => !assigned.has(line)) };
 }
