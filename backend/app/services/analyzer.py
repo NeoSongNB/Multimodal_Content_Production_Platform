@@ -1,4 +1,4 @@
-"""LLM 精彩片段分析器：调用 DeepSeek 分析转录文本，支持多场景模式"""
+"""使用配置的文本模型分析转录文本，支持多场景模式。"""
 
 import json
 import logging
@@ -6,9 +6,8 @@ from math import isfinite
 import re
 from dataclasses import dataclass, field
 
-from openai import AsyncOpenAI
-
 from app.config import settings
+from app.services.text_client import open_text_client
 
 logger = logging.getLogger(__name__)
 
@@ -205,11 +204,7 @@ class ClipAnalyzer:
     MAX_TOKENS_PER_BATCH = 6000
 
     def __init__(self, scene_mode: str | None = None):
-        self.client = AsyncOpenAI(
-            api_key=settings.text_api_key,
-            base_url=settings.text_base_url,
-            max_retries=0 if settings.model_provider == "ark" else 2,
-        )
+        self.client = open_text_client()
         self.model = settings.text_model
         self.scene = get_scene_config(scene_mode)
         logger.info(f"ClipAnalyzer initialized with scene '{self.scene.name}' ({self.scene.label})")
@@ -285,7 +280,7 @@ class ClipAnalyzer:
         prompt = self.scene.prompt_template.format(transcript=formatted)
         time_range = f"{batch[0]['start']:.0f}s ~ {batch[-1]['end']:.0f}s"
 
-        max_attempts = 1 if settings.model_provider == "ark" else self.MAX_RETRIES
+        max_attempts = self.MAX_RETRIES if settings.active_text_provider == "deepseek" else 1
         for attempt in range(1, max_attempts + 1):
             try:
                 logger.info(

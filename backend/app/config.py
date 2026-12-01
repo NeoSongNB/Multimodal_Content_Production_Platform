@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
 
+    # Select a text backend independently of image generation and transcription.
+    text_provider: Literal["deepseek", "ark", "freellmapi"] | None = None
+    freellmapi_api_key: str = ""
+    freellmapi_base_url: str = "http://127.0.0.1:31415/v1"
+    freellmapi_model: str = "glm-4.7-flash"
+
     # Video transcription follows the model provider unless explicitly overridden.
     asr_provider: Literal["groq", "volcengine"] | None = None
     volc_asr_api_key: str = ""
@@ -79,7 +85,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def read_shared_ark_credentials(self):
-        if self.model_provider != "ark" or not self.ark_shared_env_file:
+        if "ark" not in (self.model_provider, self.active_text_provider) or not self.ark_shared_env_file:
             return self
         path = Path(self.ark_shared_env_file).expanduser()
         if not path.is_file():
@@ -95,20 +101,32 @@ class Settings(BaseSettings):
         return self.asr_provider or ("volcengine" if self.model_provider == "ark" else "groq")
 
     @property
+    def active_text_provider(self):
+        return self.text_provider or self.model_provider
+
+    @property
     def text_api_key(self):
-        return self.ark_api_key if self.model_provider == "ark" else self.deepseek_api_key
+        if self.active_text_provider == "freellmapi":
+            return self.freellmapi_api_key
+        return self.ark_api_key if self.active_text_provider == "ark" else self.deepseek_api_key
 
     @property
     def text_base_url(self):
-        return self.ark_base_url if self.model_provider == "ark" else self.deepseek_base_url
+        if self.active_text_provider == "freellmapi":
+            return self.freellmapi_base_url
+        return self.ark_base_url if self.active_text_provider == "ark" else self.deepseek_base_url
 
     @property
     def text_model(self):
-        return self.ark_text_model if self.model_provider == "ark" else self.deepseek_model
+        if self.active_text_provider == "freellmapi":
+            return self.freellmapi_model
+        return self.ark_text_model if self.active_text_provider == "ark" else self.deepseek_model
 
     @property
     def text_options(self):
-        return {"extra_body": {"thinking": {"type": "disabled"}}} if self.model_provider == "ark" else {}
+        if self.active_text_provider == "freellmapi":
+            return {"extra_headers": {"X-FreeLLM-Cache": "off", "X-FreeLLM-Compress": "off"}}
+        return {"extra_body": {"thinking": {"type": "disabled"}}} if self.active_text_provider == "ark" else {}
 
     @property
     def image_api_key(self):

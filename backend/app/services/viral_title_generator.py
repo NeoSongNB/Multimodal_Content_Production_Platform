@@ -1,10 +1,10 @@
-"""爆款标题生成器：调用 DeepSeek 为单个切片生成抖音风格爆款标题"""
+"""为单个切片生成抖音风格标题。"""
 
 import json
 import logging
 import re
 
-from openai import AsyncOpenAI
+from app.services.text_client import open_text_client
 
 from app.config import settings
 
@@ -43,11 +43,7 @@ class ViralTitleGenerator:
     """抖音风格爆款标题生成器"""
 
     def __init__(self):
-        self.client = AsyncOpenAI(
-            api_key=settings.text_api_key,
-            base_url=settings.text_base_url,
-            max_retries=0 if settings.model_provider == "ark" else 2,
-        )
+        self.client = open_text_client()
         self.model = settings.text_model
 
     async def generate(self, clip_context: dict) -> list[str]:

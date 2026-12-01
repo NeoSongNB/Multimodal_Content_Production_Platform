@@ -10,13 +10,13 @@ import httpx
 from fastapi import HTTPException
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
-from openai import AsyncOpenAI
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
 
 from app.assets.models import now
 from app.config import settings
 from app.db import async_session
+from app.services.text_client import open_text_client
 from .asset_output import ExecutionEnded, ImageOutput, active_run
 from .checkpoints import postgres_saver, setup_saver
 from .models import ContentArticle, ContentRun, GeneratedImage
@@ -76,10 +76,7 @@ async def open_providers():
     else:
         validate_provider_config()
         async with (
-            AsyncOpenAI(
-                api_key=settings.text_api_key, base_url=settings.text_base_url,
-                max_retries=0, timeout=60,
-            ) as llm,
+            open_text_client(max_retries=0, timeout=60) as llm,
             httpx.AsyncClient(timeout=100) as image_client,
         ):
             yield ContentLLM(llm, settings.text_model, options=settings.text_options), ImageService(

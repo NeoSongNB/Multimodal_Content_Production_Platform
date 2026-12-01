@@ -121,6 +121,8 @@ uv run uvicorn app.main:app --port 8001
 
 使用真实图文模型时设置 `CONTENT_MOCK=false`。本地验证素材和图文时可选择 `ASSET_STORAGE=local`，也可用 `CONTENT_MOCK=true` 跑离线流程。部署时设 `ASSET_STORAGE=tos` 并填写 `TOS_*`，使用私有 Bucket。Bucket CORS 允许工作台来源的 PUT、GET、HEAD 和签名请求头（包括 `Content-Type`），同时验证 Range 和下载文件名。为 `staging/` 配置过期回收策略。`STORAGE_DIR` 需持久化，供配图归档重试读取暂存文件。
 
+要用本机 FreeLLMAPI 处理选题、写稿、片段推荐、标题和剪辑建议，在 `backend/.env` 设置 `TEXT_PROVIDER=freellmapi`、`FREELLMAPI_BASE_URL=http://127.0.0.1:31415/v1` 及 `FREELLMAPI_API_KEY`。密钥使用 FreeLLMAPI 的统一 API Key。`FREELLMAPI_MODEL` 默认是 `glm-4.7-flash`，也可填写本机网关模型目录中的其他 ID。配图与语音采用各自配置，完整流程仍可能消耗对应服务的额度。需要手动切回豆包文字模型时设置 `TEXT_PROVIDER=ark` 并使用已有方舟凭据。
+
 **3. 启动工作台**
 
 在另一个终端从仓库根目录执行。

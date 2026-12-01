@@ -1,12 +1,11 @@
-"""剪辑思路生成器：调用 DeepSeek 为单个切片生成结构化剪辑指导"""
+"""为单个切片生成结构化剪辑指导。"""
 
 import json
 import logging
 import re
 
-from openai import AsyncOpenAI
-
 from app.config import settings
+from app.services.text_client import open_text_client
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +69,7 @@ class EditingGuideGenerator:
     """短视频剪辑思路生成器"""
 
     def __init__(self):
-        self.client = AsyncOpenAI(
-            api_key=settings.text_api_key,
-            base_url=settings.text_base_url,
-            max_retries=0 if settings.model_provider == "ark" else 2,
-        )
+        self.client = open_text_client()
         self.model = settings.text_model
 
     async def generate(self, clip_context: dict) -> dict:

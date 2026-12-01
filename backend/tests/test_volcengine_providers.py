@@ -9,7 +9,7 @@ from openai import AsyncOpenAI
 from app.config import Settings, settings
 from app.content.providers import ContentLLM, ImageService
 from app.content.state import ProductionInput
-from app.services import transcriber
+from app.services import text_client, transcriber
 
 # These dummy inputs are intercepted by an in-process HTTP transport.
 FIXTURE_KEY = "test-fixture-key"
@@ -24,6 +24,37 @@ def test_ark_shared_config_and_precedence(tmp_path):
     assert config.image_api_key == "fixture-image"
     assert config.speech_provider == "volcengine" and config.text_model.startswith("doubao")
     assert Settings(_env_file=None, model_provider="ark", ark_api_key=FIXTURE_KEY).image_api_key == FIXTURE_KEY
+
+
+@pytest.mark.asyncio
+async def test_gateway_overrides_text_without_using_ark_credentials(monkeypatch):
+    config = Settings(
+        _env_file=None, model_provider="ark", text_provider="freellmapi",
+        ark_api_key="fixture-ark", freellmapi_api_key=FIXTURE_KEY,
+    )
+    assert config.image_api_key == "fixture-ark"
+    assert config.speech_provider == "volcengine"
+    monkeypatch.setattr(text_client, "settings", config)
+
+    def reply(request):
+        assert str(request.url) == "http://127.0.0.1:31415/v1/chat/completions"
+        assert request.headers["Authorization"] == f"Bearer {FIXTURE_KEY}"
+        assert request.headers["X-FreeLLM-Cache"] == "off"
+        payload = json.loads(request.content)
+        assert payload["model"] == "glm-4.7-flash"
+        assert "thinking" not in payload
+        assert payload["response_format"] == {"type": "json_object"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"topics":[{"title":"示例"}]}'}}]})
+
+    monkeypatch.setattr(
+        text_client, "DefaultAsyncHttpxClient",
+        lambda **options: httpx.AsyncClient(transport=httpx.MockTransport(reply), **options),
+    )
+    async with text_client.open_text_client() as client:
+        assert client.max_retries == 0
+        provider = ContentLLM(client, config.text_model, options=config.text_options)
+        result = await provider.plan_topics(ProductionInput(topic_direction="测试", topic_count=1), "")
+        assert result.value == ["示例"]
 
 
 @pytest.mark.asyncio

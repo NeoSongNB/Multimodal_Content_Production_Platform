@@ -64,6 +64,6 @@ async def health():
     return {
         "status": "ok", "service": "ai-slice", "storage": "local",
         "database": engine.dialect.name, "asset_storage": settings.asset_storage,
-        "content_provider": "mock" if settings.content_mock else settings.model_provider,
+        "content_provider": "mock" if settings.content_mock else settings.active_text_provider,
         "speech_provider": settings.speech_provider,
     }
