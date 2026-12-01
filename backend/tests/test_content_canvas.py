@@ -1,0 +1,110 @@
+import pytest
+
+from app.content import runtime
+from test_asset_integration import account, advance_to_article, env, wait_status
+
+
+async def post(client, owner, path, key, body):
+    return await client.post(path, headers={**owner, "Idempotency-Key": key}, json=body)
+
+
+async def approve(client, owner, url, article, *, defer):
+    result = await post(client, owner, url + "/resume" + ("?defer_images=true" if defer else ""), "approve", {
+        "stage": "article_review", "action": "approve", "data": {"article_version": article["article_version"]},
+    })
+    assert result.status_code == 202, result.text
+    await wait_status(client, owner, url, "completed")
+
+
+@pytest.mark.asyncio
+async def test_completed_canvas_forks_article_and_keeps_reused_and_new_image_plans(env, monkeypatch):
+    client, sessions, _ = env
+    owner, _ = await account(client, sessions, "canvas-owner")
+    stranger, _ = await account(client, sessions, "canvas-stranger")
+    url, original = await advance_to_article(client, owner, {"topic_direction": "旧稿", "image_count": 2})
+    await approve(client, owner, url, original, defer=False)
+    original_items = (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]
+    old_image_ids = [item["asset_id"] for item in original_items]
+
+    real_generate = runtime.MockContentProvider.generate
+    generated = []
+
+    async def count_image(self, point):
+        generated.append(point)
+        return await real_generate(self, point)
+
+    monkeypatch.setattr(runtime.MockContentProvider, "generate", count_image)
+    assert (await client.get(url + "/canvas", headers=stranger)).status_code == 404
+    fork = await post(client, owner, url + "/fork-article", "revise", {
+        "article_id": original["article_id"], "feedback": "增加一个例子",
+    })
+    assert fork.status_code == 202, fork.text
+    run_url = url.rsplit("/", 1)[0] + "/" + fork.json()["run_id"]
+    await wait_status(client, owner, run_url, "article_review_pending")
+    new = (await client.get(run_url + "/article", headers=owner)).json()
+    assert new["display_version"] == 2 and "增加一个例子" in new["content"]
+    assert (await client.get(url + "/article", headers=owner)).json() == original
+    await approve(client, owner, run_url, new, defer=True)
+    assert not generated
+
+    plan_a = {"article_id": new["article_id"], "slots": old_image_ids}
+    first = await post(client, owner, url + "/image-plans", "reuse", plan_a)
+    replay = await post(client, owner, url + "/image-plans", "reuse", plan_a)
+    assert first.status_code == replay.status_code == 202
+    assert first.json() == replay.json()
+    assert (await post(client, owner, url + "/image-plans", "reuse", {
+        **plan_a, "slots": [],
+    })).status_code == 409
+    assert not generated
+
+    second = await post(client, owner, url + "/image-plans", "generate-one", {
+        "article_id": new["article_id"], "slots": [old_image_ids[0], None],
+    })
+    assert second.status_code == 202, second.text
+    image_run = url.rsplit("/", 1)[0] + "/" + second.json()["node_id"].split(":")[1]
+    await wait_status(client, owner, image_run, "completed")
+    outputs = (await client.get(image_run + "/outputs", headers=owner)).json()["image_generation_items"]
+    assert outputs[0]["reused"] and outputs[0]["asset_id"] == old_image_ids[0]
+    assert outputs[1]["asset_id"] not in old_image_ids and len(generated) == 1
+    stored = (await client.get("/api/v1/assets/" + outputs[1]["asset_id"], headers=owner)).json()
+    assert any(rel["related_type"] == "content_workflow" and rel["related_id"] == url.rsplit("/", 1)[1]
+               for rel in stored["relations"])
+
+    canvas = (await client.get(url + "/canvas", headers=owner)).json()
+    nodes = {node["id"]: node for node in canvas["nodes"]}
+    assert nodes["article:" + new["article_id"]]["parent_id"] == "article:" + original["article_id"]
+    assert len([node for node in nodes.values() if node["kind"] == "images"]) == 3
+    for plan in (first, second):
+        assert nodes[plan.json()["node_id"]]["parent_id"] == "article:" + new["article_id"]
+    assert [item["asset_id"] for item in (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]] == old_image_ids
+
+
+@pytest.mark.asyncio
+async def test_fork_picks_saved_topic_without_regeneration_and_hides_branches_from_list(env, monkeypatch):
+    client, sessions, _ = env
+    owner, _ = await account(client, sessions, "canvas-topics")
+    url, original = await advance_to_article(client, owner, {"topic_direction": "两个方向"})
+    await approve(client, owner, url, original, defer=True)
+    topics = (await client.get(url + "/topics?round=1", headers=owner)).json()["topic_candidates"]
+
+    async def unexpected_plan(*args):
+        pytest.fail("forking an existing topic round should reuse its candidates")
+
+    monkeypatch.setattr(runtime.MockContentProvider, "plan_topics", unexpected_plan)
+    fork = await post(client, owner, url + "/fork-topic", "fork-topics", {
+        "source_run_id": url.rsplit("/", 1)[1], "topic_round": 1,
+    })
+    assert fork.status_code == 202, fork.text
+    branch_id = fork.json()["node_id"].split(":")[1]
+    branch = url.rsplit("/", 1)[0] + "/" + branch_id
+    assert (await client.get(branch + "/topics?round=1", headers=owner)).json()["topic_candidates"] == topics
+    chosen = await post(client, owner, branch + "/resume/stream", "pick", {
+        "stage": "topic_review", "action": "approve",
+        "data": {"topic_round": 1, "selected_topic_id": topics[1]["id"]},
+    })
+    assert chosen.status_code == 200 and '"llm_token"' in chosen.text, chosen.text
+    await wait_status(client, owner, branch, "article_review_pending")
+    draft = (await client.get(branch + "/article", headers=owner)).json()
+    assert topics[1]["title"] in draft["content"] and draft["display_version"] == 2
+    listing = (await client.get(url.rsplit("/", 1)[0], headers=owner)).json()
+    assert listing["total"] == 1 and listing["items"][0]["workflow_id"] != branch_id

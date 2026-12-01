@@ -53,6 +53,8 @@ export interface Topic {
 
 export interface Article {
   article_version: number;
+  display_version?: number;
+  article_id?: string;
   content: string;
 }
 
@@ -65,6 +67,7 @@ export interface ImageResult {
   error_stage?: string;
   asset_id?: string;
   preview_url?: string;
+  reused?: boolean;
 }
 
 export interface ContentHistory {
@@ -91,9 +94,43 @@ export interface ContentSnapshot {
 export interface ContentService {
   list(page: number, signal: AbortSignal): Promise<{ items: ContentRun[]; total: number; page_size: number }>;
   create(input: ContentInput, key: string, signal: AbortSignal): Promise<ContentRun>;
-  snapshot(id: string, signal?: AbortSignal): Promise<ContentSnapshot>;
+  snapshot(id: string, signal?: AbortSignal, scope?: NodeScope): Promise<ContentSnapshot>;
   review(id: string, decision: Review, key: string, onToken: (text: string, version: number) => void, signal: AbortSignal): Promise<void>;
   history(id: string, signal: AbortSignal): Promise<ContentHistory[]>;
   retry(id: string, ids: string[], key: string, signal: AbortSignal): Promise<void>;
+  retryVisuals(id: string, key: string, signal: AbortSignal): Promise<void>;
   cancel(id: string, key: string, signal: AbortSignal): Promise<void>;
+}
+
+export interface NodeScope {
+  kind: 'topics' | 'article' | 'images';
+  number?: number;
+}
+
+export interface CanvasNode extends NodeScope {
+  id: string;
+  run_id: string;
+  parent_id?: string | null;
+  article_id?: string;
+  version?: number;
+  title: string;
+  subtitle?: string | null;
+  feedback?: string;
+  status: ContentStatus | 'approved' | 'saved';
+  active: boolean;
+}
+
+export interface CanvasState {
+  title: string;
+  selected_topic?: string;
+  nodes: CanvasNode[];
+  default_node?: string;
+  running: boolean;
+  image_count: number;
+}
+
+export interface ReusableImage {
+  id: string;
+  title: string;
+  index: number;
 }

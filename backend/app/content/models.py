@@ -14,6 +14,8 @@ class ContentRun(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     owner_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    root_id: Mapped[UUID | None] = mapped_column(ForeignKey("content_workflows.id"), index=True)
+    origin: Mapped[dict | None] = mapped_column(json_storage)
     create_key: Mapped[str] = mapped_column(String(128))
     create_fingerprint: Mapped[str] = mapped_column(String(64))
     request: Mapped[dict] = mapped_column(json_storage)
@@ -44,6 +46,15 @@ class ContentArticle(Base):
     workflow_id: Mapped[UUID] = mapped_column(ForeignKey("content_workflows.id"))
     version: Mapped[int] = mapped_column(Integer)
     body: Mapped[str] = mapped_column(Text)
+    display_version: Mapped[int | None] = mapped_column(Integer)
+
+
+class ContentTopicRound(Base):
+    __tablename__ = "content_topic_rounds"
+
+    workflow_id: Mapped[UUID] = mapped_column(ForeignKey("content_workflows.id"), primary_key=True)
+    number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    candidates: Mapped[list[dict]] = mapped_column(json_storage)
 
 
 class GeneratedImage(Base):

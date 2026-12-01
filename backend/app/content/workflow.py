@@ -288,7 +288,10 @@ def build_content_graph(
     topics = StateGraph(ContentProductionState)
     topics.add_node("plan_topics", plan_topics)
     topics.add_node("topic_review", topic_review)
-    topics.add_edge(START, "plan_topics")
+    topics.add_conditional_edges(
+        START, lambda state: "review" if state.get("entry") == "topic_review" else "plan",
+        {"review": "topic_review", "plan": "plan_topics"},
+    )
     topics.add_conditional_edges(
         "plan_topics", route, {"failed": END, "advance": "topic_review"}
     )
@@ -299,7 +302,11 @@ def build_content_graph(
     graph.add_node("article_review", article_review)
     graph.add_node("extract_visuals", extract_visuals)
     graph.add_node("generate_images", generate_images)
-    graph.add_edge(START, "topic_selection")
+    graph.add_conditional_edges(
+        START, lambda state: state.get("entry", "topics"),
+        {"topics": "topic_selection", "topic_review": "topic_selection",
+         "article": "write_article", "images": "extract_visuals"},
+    )
     graph.add_conditional_edges(
         "topic_selection", route, {"failed": END, "advance": "write_article"}
     )

@@ -10,7 +10,7 @@ import httpx
 from fastapi import HTTPException
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
 
 from app.assets.models import now
@@ -19,7 +19,7 @@ from app.db import async_session
 from app.services.text_client import open_text_client
 from .asset_output import ExecutionEnded, ImageOutput, active_run
 from .checkpoints import postgres_saver, setup_saver
-from .models import ContentArticle, ContentRun, GeneratedImage
+from .models import ContentArticle, ContentRun, ContentTopicRound, GeneratedImage
 from .providers import ContentLLM, ImageService, ModelResult
 from .workflow import build_content_graph
 
@@ -104,14 +104,26 @@ async def open_checkpointer():
 
 async def save_state(run_id, execution_id, values):
     async with async_session() as db:
+        current = await active_run(db, run_id, execution_id, lock=False)
+        root_id = current.root_id or current.id
+        # Serialize display-version allocation across branches of one canvas.
+        await db.execute(select(ContentRun.id).where(ContentRun.id == root_id).with_for_update())
         run = await active_run(db, run_id, execution_id)
-        if values.get("article_content") is not None and values.get("article_version"):
+        if values.get("topic_round") and values.get("topic_candidates"):
+            key = (run.id, values["topic_round"])
+            if await db.get(ContentTopicRound, key) is None:
+                db.add(ContentTopicRound(workflow_id=key[0], number=key[1], candidates=values["topic_candidates"]))
+        if (run.origin or {}).get("kind") != "images" and values.get("article_content") is not None and values.get("article_version"):
             article = await db.scalar(select(ContentArticle.id).where(
                 ContentArticle.workflow_id == run_id, ContentArticle.version == values["article_version"],
             ))
             if article is None:
+                latest = await db.scalar(select(func.max(func.coalesce(ContentArticle.display_version, ContentArticle.version)))
+                    .join(ContentRun, ContentRun.id == ContentArticle.workflow_id)
+                    .where((ContentRun.id == root_id) | (ContentRun.root_id == root_id)))
                 db.add(ContentArticle(
                     workflow_id=run_id, version=values["article_version"], body=values["article_content"],
+                    display_version=(latest or 0) + 1,
                 ))
         run.state = values
         run.status = values["status"]
@@ -161,8 +173,15 @@ async def execute(run_id, execution_id, kind, payload, events):
                         llm, images, output.store_image, saver, process_images=output,
                     )
                     config = {"configurable": {"thread_id": str(run_id)}}
-                    graph_input = ({"workflow_id": str(run_id), "request": payload}
-                                   if kind == "create" else Command(resume=payload))
+                    if kind == "create":
+                        graph_input = {"workflow_id": str(run_id), "request": payload}
+                    elif kind in {"fork", "retry_visuals"}:
+                        graph_input = payload
+                    elif kind == "seed_topic_review":
+                        await graph.ainvoke(payload["seed"], config)
+                        graph_input = Command(resume=payload["review"])
+                    else:
+                        graph_input = Command(resume=payload)
                     async for event in graph.astream(graph_input, config, stream_mode="custom"):
                         if events is not None and not events.full():
                             events.put_nowait(event)
@@ -199,11 +218,12 @@ async def retry_images(run_id, execution_id, ids, output, images):
             query = query.where(GeneratedImage.id.in_(ids))
         items = (await db.scalars(query)).all()
         previous = run.state
+        reused = any((run.origin or {}).get("slots", []))
     await output.process(items, images, output.store_image)
     async with async_session() as db:
         rows = (await db.scalars(select(GeneratedImage).where(GeneratedImage.workflow_id == run_id))).all()
         successes = sum(item.asset_id is not None for item in rows)
-    status = "completed" if rows and successes == len(rows) else "partial_failed" if successes else "failed"
+    status = "completed" if rows and successes == len(rows) else "partial_failed" if successes or reused else "failed"
     await save_state(run_id, execution_id, {
         **previous, "status": status, "failed_node": "" if status == "completed" else "generate_images",
         "error": "" if status == "completed" else "部分或全部配图未完成",

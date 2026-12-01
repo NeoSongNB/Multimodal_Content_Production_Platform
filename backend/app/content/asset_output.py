@@ -71,14 +71,21 @@ class ImageOutput:
     def __init__(self, run_id, execution_id):
         self.run_id = run_id
         self.execution_id = execution_id
+        self.parallel = asyncio.Semaphore(3)
 
     async def prepare(self, state):
         async with async_session() as db:
             run = await active_run(db, self.run_id, self.execution_id)
-            article = await db.scalar(select(ContentArticle).where(
-                ContentArticle.workflow_id == run.id,
-                ContentArticle.version == state["approved_article_version"],
-            ))
+            origin = run.origin or {}
+            if origin.get("kind") == "images":
+                article = await db.get(ContentArticle, UUID(origin["article_id"]))
+                positions = [index for index, asset_id in enumerate(origin["slots"]) if asset_id is None]
+            else:
+                article = await db.scalar(select(ContentArticle).where(
+                    ContentArticle.workflow_id == run.id,
+                    ContentArticle.version == state["approved_article_version"],
+                ))
+                positions = range(len(state["visual_points"]))
             if article is None:
                 raise RuntimeError("approved article version missing")
             existing = (await db.scalars(select(GeneratedImage).where(GeneratedImage.workflow_id == run.id))).all()
@@ -86,7 +93,7 @@ class ImageOutput:
                 existing = [
                     GeneratedImage(id=uuid4(), workflow_id=run.id, article_id=article.id,
                                    image_index=index, visual_point=point, status="pending")
-                    for index, point in enumerate(state["visual_points"])
+                    for index, point in zip(positions, state["visual_points"], strict=True)
                 ]
                 db.add_all(existing)
             if any(item.article_id != article.id for item in existing):
@@ -97,7 +104,13 @@ class ImageOutput:
 
     async def __call__(self, state, provider, store_image):
         items = await self.prepare(state)
-        return await self.process(items, provider, store_image)
+        results = await self.process(items, provider, store_image)
+        async with async_session() as db:
+            run = await active_run(db, self.run_id, self.execution_id, lock=False)
+            for index, asset_id in enumerate((run.origin or {}).get("slots", [])):
+                if asset_id:
+                    results.append({"index": index, "status": "completed", "asset_id": asset_id})
+        return sorted(results, key=lambda result: result["index"])
 
     async def process(self, items, provider, store_image):
         return await asyncio.gather(*(self.process_one(item, provider, store_image) for item in items))
@@ -107,7 +120,7 @@ class ImageOutput:
             return stored_image(previous)
         stage = "generation"
         try:
-            async with image_slots:
+            async with self.parallel, image_slots:
                 async with async_session() as db:
                     await active_run(db, self.run_id, self.execution_id)
                     item = await db.get(GeneratedImage, previous.id)
@@ -189,13 +202,16 @@ class ImageOutput:
             article = await db.get(ContentArticle, item.article_id)
             topic = run.state.get("selected_topic") or run.request["topic_direction"]
             assets = AssetService(db, run.owner_id)
-            folder_id = await assets.workflow_folder("content_workflow", run.id, topic)
+            root = await db.get(ContentRun, run.root_id) if run.root_id else run
+            folder_title = root.state.get("selected_topic") or root.request["topic_direction"]
+            folder_id = await assets.workflow_folder("content_workflow", root.id, folder_title)
+            version = article.display_version or article.version
             asset = assets.register(
-                key=key, filename=f"article-{article.version}-{index + 1}.{MIME_EXTENSIONS[mime]}",
+                key=key, filename=f"article-{version}-{index + 1}.{MIME_EXTENSIONS[mime]}",
                 mime=mime, size=size, category="cover" if index == 0 else "illustration",
                 title=f"{topic[:170]} 配图 {index + 1}",
                 folder_id=folder_id,
-                sources=[("content_workflow", run.id, "generated_by"),
+                sources=[("content_workflow", root.id, "generated_by"),
                          ("content_article", article.id, "illustrates"),
                          ("image_item", item.id, "generated_from")],
             )

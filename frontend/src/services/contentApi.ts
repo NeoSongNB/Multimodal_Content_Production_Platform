@@ -1,6 +1,6 @@
 import api, { authenticatedFetch } from './api';
 import { readEventStream } from './eventStream';
-import type { Article, ContentHistory, ContentRun, ContentService, ImageResult, Topic } from '../types/content';
+import type { Article, CanvasState, ContentHistory, ContentRun, ContentService, ImageResult, ReusableImage, Topic } from '../types/content';
 
 const base = '/content-workflows';
 const pageSize = 20;
@@ -20,21 +20,21 @@ export const contentApi: ContentService = {
     return data;
   },
 
-  async snapshot(id, signal) {
+  async snapshot(id, signal, scope) {
     const path = idPath(id);
     const { data: run } = await api.get<ContentRun>(path, { signal });
-    const hasTopics = run.status === 'topic_review_pending';
-    const hasArticle = Boolean(run.article_version) && !hasTopics;
-    const hasOutputs = ['generating_images', 'persisting_assets', 'completed', 'partial_failed', 'cancelled'].includes(run.status) ||
+    const hasTopics = scope ? scope.kind === 'topics' && Boolean(scope.number) : run.status === 'topic_review_pending';
+    const hasArticle = scope ? scope.kind === 'article' && Boolean(scope.number ?? run.article_version) : Boolean(run.article_version) && !hasTopics;
+    const hasOutputs = scope ? scope.kind === 'images' : ['generating_images', 'persisting_assets', 'completed', 'partial_failed', 'cancelled'].includes(run.status) ||
       (run.status === 'failed' && run.failed_node === 'generate_images');
 
     const [topics, article, images] = await Promise.all([
-      hasTopics ? api.get<Topic[] | { topic_candidates: Topic[]; topic_round?: number }>(path + '/topics', { signal }).then(({ data }) => {
+      hasTopics ? api.get<Topic[] | { topic_candidates: Topic[]; topic_round?: number }>(path + '/topics', { signal, params: { round: scope?.number } }).then(({ data }) => {
         if (Array.isArray(data)) return data;
-        run.topic_round = data.topic_round ?? run.topic_round;
+        if (!scope) run.topic_round = data.topic_round ?? run.topic_round;
         return data.topic_candidates ?? [];
       }) : [],
-      hasArticle ? api.get<Article | { article_version: number; article_content: string }>(path + '/article', { signal }).then(({ data }) =>
+      hasArticle ? api.get<Article | { article_version: number; article_content: string }>(path + '/article', { signal, params: { version: scope?.number } }).then(({ data }) =>
         'article_content' in data ? { article_version: data.article_version, content: data.article_content } : data) : null,
       hasOutputs ? api.get<{ image_generation_items?: ImageResult[]; images?: ImageResult[] }>(path + '/outputs', { signal })
         .then(({ data }) => data.image_generation_items ?? data.images ?? []) : [],
@@ -47,7 +47,7 @@ export const contentApi: ContentService = {
       (decision.stage === 'article_review' && decision.action === 'reject');
     const path = idPath(id) + '/resume';
     if (!stream) {
-      await api.post(path, decision, { headers: writeHeaders(key), timeout: 0, signal });
+      await api.post(path, decision, { headers: writeHeaders(key), params: { defer_images: decision.stage === 'article_review' }, timeout: 0, signal });
       return;
     }
 
@@ -84,7 +84,39 @@ export const contentApi: ContentService = {
     });
   },
 
+  async retryVisuals(id, key, signal) {
+    await api.post(idPath(id) + '/retry-visuals', {}, { headers: writeHeaders(key), signal });
+  },
+
   async cancel(id, key, signal) {
     await api.delete(idPath(id), { headers: writeHeaders(key), signal });
+  },
+};
+
+async function createBranch(id: string, action: string, body: object, key: string, signal: AbortSignal) {
+  const { data } = await api.post<{ node_id: string }>(idPath(id) + '/' + action, body, {
+    headers: writeHeaders(key), signal,
+  });
+  return data.node_id;
+}
+
+export const contentCanvasApi = {
+  async read(id: string, signal?: AbortSignal) {
+    return (await api.get<CanvasState>(idPath(id) + '/canvas', { signal })).data;
+  },
+  async article(id: string, version: number, signal?: AbortSignal) {
+    return (await api.get<Article>(idPath(id) + '/article', { params: { version }, signal })).data;
+  },
+  async reusable(id: string, signal?: AbortSignal) {
+    return (await api.get<ReusableImage[]>(idPath(id) + '/reusable-images', { signal })).data;
+  },
+  forkTopic(id: string, source: string, round: number, key: string, signal: AbortSignal) {
+    return createBranch(id, 'fork-topic', { source_run_id: source, topic_round: round }, key, signal);
+  },
+  forkArticle(id: string, articleId: string, feedback: string, key: string, signal: AbortSignal) {
+    return createBranch(id, 'fork-article', { article_id: articleId, feedback }, key, signal);
+  },
+  imagePlan(id: string, articleId: string, slots: (string | null)[], key: string, signal: AbortSignal) {
+    return createBranch(id, 'image-plans', { article_id: articleId, slots }, key, signal);
   },
 };

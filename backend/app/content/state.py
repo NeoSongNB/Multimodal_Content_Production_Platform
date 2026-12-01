@@ -98,6 +98,7 @@ class ImageItem(TypedDict, total=False):
 class ContentProductionState(TypedDict, total=False):
     workflow_id: str
     request: dict
+    entry: str
     topic_round: int
     topic_candidates: list[Candidate]
     selected_topic_id: str
