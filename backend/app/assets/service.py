@@ -3,21 +3,27 @@
 import asyncio
 import hashlib
 import logging
-from datetime import timedelta
-from pathlib import Path
-from uuid import UUID, uuid4
+from datetime import UTC, datetime, timedelta
+from itertools import count
+from pathlib import Path, PureWindowsPath
+from typing import Literal
+from uuid import UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as insert_postgres
+from sqlalchemy.dialects.sqlite import insert as insert_sqlite
 
 from app.config import settings
 from app.db import async_session
-from app.models.database import Clip, Task, User
+from app.models.database import AudioUpload, Clip, Task, User
 from .models import Asset, AssetFolder, AssetRelation, AssetUpload, now
 from .schemas import AssetDetail, AssetView, RelationView, UploadCompleted, UploadInput, UploadPending
 from .storage import MIME_EXTENSIONS, get_storage, storage_call
 
 logger = logging.getLogger(__name__)
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def object_key(prefix, owner, mime):
@@ -105,19 +111,58 @@ class AssetService:
             for pk in wanted
         ]
 
-    async def clip_sources(self, clip_id, *, lock=False):
-        if not clip_id:
-            return []
+    async def video_clip_task(self, clip_id: UUID | None, *, lock=False) -> Task | None:
+        if clip_id is None:
+            return None
         query = (
-            select(Clip.id, Task.id).join(Task, Task.id == Clip.task_id)
+            select(Task).join(Clip, Clip.task_id == Task.id)
             .where(Clip.id == clip_id, Task.owner_id == self.owner, Task.deleted_at.is_(None), Task.status == "completed")
         )
         if lock:
             query = query.with_for_update()
-        row = (await self.db.execute(query)).one_or_none()
-        if row is None:
+        task = await self.db.scalar(query)
+        if task is None:
             raise HTTPException(404, "可归档的视频片段不存在")
-        return [("clip", row[0], "derived_from"), ("video_task", row[1], "generated_from")]
+        return task
+
+    async def video_folder(self, task: Task) -> UUID:
+        filename = task.video_filename
+        if task.audio_upload_id:
+            # The browser keeps the original video basename in the audio upload.
+            original = await self.db.scalar(select(AudioUpload.filename).where(
+                AudioUpload.id == task.audio_upload_id, AudioUpload.owner_id == self.owner,
+            ))
+            if original and original != ".mp3":
+                filename = original
+        title = PureWindowsPath(filename).stem
+        return await self.workflow_folder("video_task", task.id, title, task.created_at)
+
+    async def workflow_folder(
+        self, source: Literal["video_task", "content_workflow"], source_id: UUID,
+        title: str, created_at: datetime,
+    ) -> UUID:
+        # The workflow identity survives folder rename and move operations.
+        folder_id = uuid5(self.owner, f"asset-folder:{source}:{source_id}")
+        stamp = created_at.replace(tzinfo=UTC) if created_at.tzinfo is None else created_at
+        timestamp = stamp.astimezone(SHANGHAI).strftime("%Y/%m/%d/%H/%M")
+        base = " ".join(title.split()) or ("视频" if source == "video_task" else "图文选题")
+        label_suffix = "剪裁" if source == "video_task" else ""
+        existing = select(AssetFolder.id).where(
+            AssetFolder.id == folder_id, AssetFolder.owner_id == self.owner,
+        ).with_for_update()
+        insert_folder = insert_sqlite if self.db.get_bind().dialect.name == "sqlite" else insert_postgres
+        for number in count(1):
+            if await self.db.scalar(existing):
+                return folder_id
+            copy_suffix = f"（{number}）" if number > 1 else ""
+            suffix = f"{label_suffix}{copy_suffix} · {timestamp}"
+            name = base[:100 - len(suffix)].rstrip() + suffix
+            # Either the workflow ID or the root folder name can conflict.
+            created = await self.db.scalar(insert_folder(AssetFolder).values(
+                id=folder_id, owner_id=self.owner, parent_key="", name=name,
+            ).on_conflict_do_nothing().returning(AssetFolder.id))
+            if created:
+                return folder_id
 
     def register(self, *, key, filename, mime, size, category, title, sources, description="", tags=None, folder_id=None):
         asset = Asset(
@@ -156,7 +201,7 @@ class AssetService:
             AssetUpload.owner_id == self.owner, AssetUpload.idempotency_key == idem,
         ).with_for_update())
         if session is None:
-            await self.clip_sources(data.source_clip_id)
+            await self.video_clip_task(data.source_clip_id)
             await self.folder(data.folder_id)
             session = AssetUpload(
                 owner_id=self.owner, idempotency_key=idem, fingerprint=fingerprint, payload=data.model_dump(mode="json"),
@@ -203,7 +248,7 @@ class AssetService:
         data = UploadInput.model_validate(session.payload)
         store = get_storage()
         if not session.source_etag:
-            await self.clip_sources(data.source_clip_id)
+            await self.video_clip_task(data.source_clip_id)
             info = await self.verify_object(store, session.object_key, data.mime_type, data.size_bytes)
             session.source_etag = info.etag
             session.candidate_key = object_key("objects", self.owner, data.mime_type)
@@ -213,15 +258,21 @@ class AssetService:
             if session.status == "completed":
                 return await self.detail(await self.asset(session.asset_id, status=None))
             self.ensure_pending(session)
-        sources = await self.clip_sources(data.source_clip_id, lock=True)
+        task = await self.video_clip_task(data.source_clip_id, lock=True)
         await self.folder(data.folder_id, lock=True)
         if await storage_call(store.head, session.candidate_key) is None:
             await storage_call(store.copy, session.object_key, session.candidate_key, session.source_etag)
         await self.verify_object(store, session.candidate_key, data.mime_type, data.size_bytes)
+        folder_id = data.folder_id
+        sources = []
+        if task is not None:
+            sources = [("clip", data.source_clip_id, "derived_from"), ("video_task", task.id, "generated_from")]
+            if folder_id is None:
+                folder_id = await self.video_folder(task)
         asset = self.register(
             key=session.candidate_key, filename=data.filename, mime=data.mime_type, size=data.size_bytes,
             category=data.category, title=data.title, sources=sources, description=data.description,
-            tags=data.tags, folder_id=data.folder_id,
+            tags=data.tags, folder_id=folder_id,
         )
         await self.db.flush()
         session.asset_id = asset.id

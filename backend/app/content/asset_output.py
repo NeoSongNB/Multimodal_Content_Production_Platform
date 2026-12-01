@@ -187,10 +187,14 @@ class ImageOutput:
             if item.asset_id:
                 return str(item.asset_id)
             article = await db.get(ContentArticle, item.article_id)
-            asset = AssetService(db, run.owner_id).register(
+            topic = run.state.get("selected_topic") or run.request["topic_direction"]
+            assets = AssetService(db, run.owner_id)
+            folder_id = await assets.workflow_folder("content_workflow", run.id, topic, run.created_at)
+            asset = assets.register(
                 key=key, filename=f"article-{article.version}-{index + 1}.{MIME_EXTENSIONS[mime]}",
                 mime=mime, size=size, category="cover" if index == 0 else "illustration",
-                title=f"{run.state.get('selected_topic', run.request['topic_direction'])[:170]} 配图 {index + 1}",
+                title=f"{topic[:170]} 配图 {index + 1}",
+                folder_id=folder_id,
                 sources=[("content_workflow", run.id, "generated_by"),
                          ("content_article", article.id, "illustrates"),
                          ("image_item", item.id, "generated_from")],
