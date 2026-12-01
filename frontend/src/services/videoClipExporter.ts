@@ -1,9 +1,7 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
-import { zipSync } from 'fflate';
 
 import {
   buildLocalClipSpecs,
-  buildClipArchiveName,
   type LocalClipExportFailure,
 } from '../utils/localClipExport';
 import {
@@ -17,7 +15,7 @@ import {
 } from './ffmpegRuntime';
 
 export interface LocalClipExportProgress {
-  stage: 'loading' | 'reading' | 'clipping' | 'zipping' | 'done';
+  stage: 'loading' | 'reading' | 'clipping' | 'done';
   currentClip: number;
   totalClips: number;
   message: string;
@@ -32,17 +30,12 @@ interface ExportVideoClipsLocallyOptions {
     end_time: number;
   }>;
   videoStartOffset?: number;
-  archiveName: string;
   expectedDuration?: number | null;
   onProgress?: (progress: LocalClipExportProgress) => void;
   signal?: AbortSignal;
-  includeClipFiles?: boolean;
 }
 
 interface LocalClipExportResult {
-  blob: Blob | null;
-  filename: string;
-  succeeded: number;
   failed: LocalClipExportFailure[];
   files: { clipIndex: number; filename: string; blob: Blob }[];
 }
@@ -53,11 +46,9 @@ export async function exportVideoClipsLocally({
   videoFile,
   clips,
   videoStartOffset = 0,
-  archiveName,
   expectedDuration,
   onProgress,
   signal,
-  includeClipFiles = false,
 }: ExportVideoClipsLocallyOptions): Promise<LocalClipExportResult> {
   const ffmpeg = await clipExporterRuntime.getFFmpeg({
     onLoadProgress: (message) => {
@@ -74,7 +65,6 @@ export async function exportVideoClipsLocally({
   });
   const clipSpecs = buildLocalClipSpecs(clips, videoStartOffset);
   const failed: LocalClipExportFailure[] = [];
-  const archiveEntries: Record<string, Uint8Array> = {};
   const files: LocalClipExportResult['files'] = [];
   const inputDir = '/input';
   const outputDir = '/output';
@@ -159,12 +149,8 @@ export async function exportVideoClipsLocally({
           throw new Error('导出结果为空');
         }
         const bytes = new Uint8Array(fileData);
-        if (includeClipFiles) {
-          files.push({ clipIndex: clip.clipIndex, filename: clip.outputName,
-            blob: new Blob([bytes.buffer], { type: 'video/mp4' }) });
-        } else {
-          archiveEntries[clip.outputName] = bytes;
-        }
+        files.push({ clipIndex: clip.clipIndex, filename: clip.outputName,
+          blob: new Blob([bytes.buffer], { type: 'video/mp4' }) });
         await ffmpeg.deleteFile(outputPath);
       } catch (error) {
         if (signal?.aborted) {
@@ -179,36 +165,18 @@ export async function exportVideoClipsLocally({
       }
     }
 
-    const succeeded = includeClipFiles ? files.length : Object.keys(archiveEntries).length;
-    if (succeeded === 0) {
-      throw new Error('所有片段导出失败，未生成可下载文件');
+    if (files.length === 0) {
+      throw new Error('所有片段裁切失败，未生成可归档文件');
     }
-
-    const singleFile = clipSpecs.length === 1;
-    if (!includeClipFiles && !singleFile) {
-      onProgress?.({
-        stage: 'zipping',
-        currentClip: clipSpecs.length,
-        totalClips: clipSpecs.length,
-        message: '正在打包 ZIP',
-      });
-    }
-
-    const filename = singleFile ? clipSpecs[0].outputName : buildClipArchiveName(archiveName);
-    const bytes = includeClipFiles ? null : new Uint8Array(singleFile ? archiveEntries[filename] : zipSync(archiveEntries));
-    const result = {
-      blob: bytes ? new Blob([bytes.buffer], { type: singleFile ? 'video/mp4' : 'application/zip' }) : null,
-      filename, succeeded, failed, files,
-    };
 
     onProgress?.({
       stage: 'done',
       currentClip: clipSpecs.length,
       totalClips: clipSpecs.length,
-      message: includeClipFiles ? '准备上传成品' : '准备下载',
+      message: '准备上传成品',
     });
 
-    return result;
+    return { files, failed };
   } catch (error) {
     if (aborted || signal?.aborted) {
       throw createAbortError();

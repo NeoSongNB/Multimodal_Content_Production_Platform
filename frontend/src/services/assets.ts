@@ -46,6 +46,10 @@ export async function listAssets(params: Record<string, string | number | boolea
   return (await api.get<AssetPage>(trash ? '/assets/trash' : '/assets', { params })).data;
 }
 
+export async function getClipAssets(taskId: string, signal?: AbortSignal) {
+  return (await api.get<Record<string, string>>('/video-tasks/' + taskId + '/clip-assets', { signal })).data;
+}
+
 export async function getAsset(id: string) {
   return (await api.get<AssetDetail>('/assets/' + id)).data;
 }

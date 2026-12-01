@@ -189,7 +189,7 @@ class ImageOutput:
             article = await db.get(ContentArticle, item.article_id)
             topic = run.state.get("selected_topic") or run.request["topic_direction"]
             assets = AssetService(db, run.owner_id)
-            folder_id = await assets.workflow_folder("content_workflow", run.id, topic, run.created_at)
+            folder_id = await assets.workflow_folder("content_workflow", run.id, topic)
             asset = assets.register(
                 key=key, filename=f"article-{article.version}-{index + 1}.{MIME_EXTENSIONS[mime]}",
                 mime=mime, size=size, category="cover" if index == 0 else "illustration",

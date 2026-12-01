@@ -1,3 +1,4 @@
+import { zipSync } from 'fflate';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import ClipCard from '../components/ClipCard';
@@ -9,11 +10,11 @@ import {
   apiMessage, apiStatus, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
   type TranscriptSegment,
 } from '../services/api';
-import { archiveFile, assetError, type UploadJob } from '../services/assets';
+import { archiveFile, assetError, getClipAssets, type UploadJob } from '../services/assets';
 import { exportVideoClipsLocally, type LocalClipExportProgress } from '../services/videoClipExporter';
 import type { TaskClip, TaskDetail } from '../types/task';
 import { formatClipRange, getClipDisplayRange } from '../utils/clipTime';
-import { summarizeLocalClipExport } from '../utils/localClipExport';
+import { buildClipArchiveName } from '../utils/localClipExport';
 import { formatCreatedAt, formatTaskDuration } from '../utils/taskTime';
 
 export default function TaskDetailPage() {
@@ -31,7 +32,7 @@ export default function TaskDetailPage() {
   const [savingName, setSavingName] = useState(false);
   const [savingSelection, setSavingSelection] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [archiveMode, setArchiveMode] = useState(false);
+  const [archivedClips, setArchivedClips] = useState<Record<string, string>>({});
   const [archiving, setArchiving] = useState(false);
   const [archives, setArchives] = useState<{ job: UploadJob; status: string; id?: string; failed?: boolean }[]>([]);
   const [exportMessage, setExportMessage] = useState('');
@@ -58,6 +59,17 @@ export default function TaskDetailPage() {
   }, [taskId, reloading]);
 
   useEffect(() => () => clipExport.current?.abort(), []);
+
+  useEffect(() => {
+    if (!ready) return;
+    const controller = new AbortController();
+    void getClipAssets(taskId, controller.signal).then(data => {
+      if (!controller.signal.aborted) setArchivedClips(current => ({ ...data, ...current }));
+    }).catch(() => {
+      // Asset discovery must not block clipping or uploading a new result.
+    });
+    return () => controller.abort();
+  }, [ready, taskId]);
 
   useEffect(() => {
     if (ready && hash.startsWith('#clip-')) document.getElementById(hash.slice(1))?.scrollIntoView({ block: 'center' });
@@ -192,6 +204,10 @@ export default function TaskDetailPage() {
         try {
           const asset = await archiveFile(job, status => update(job, status));
           update(job, '已归档', asset.id);
+          if (job.clipId) {
+            const clipId = job.clipId;
+            setArchivedClips(current => ({ ...current, [clipId]: asset.id }));
+          }
         } catch (problem) {
           update(job, assetError(problem), undefined, true);
         }
@@ -201,31 +217,44 @@ export default function TaskDetailPage() {
     }
   }
 
-  async function exportClips(file: File) {
-    if (!task || !selectedClips.length || clipExport.current) return;
+  async function exportClips(file: File, downloadCopy: boolean) {
+    if (!task || !selectedClips.length || clipExport.current || archiving) return;
     const controller = new AbortController();
     clipExport.current = controller;
     setExporting(true);
     setExportMessage('');
     try {
       const result = await exportVideoClipsLocally({
-        videoFile: file, clips: selectedClips, videoStartOffset: task.video_start_offset, archiveName: task.video_filename,
+        videoFile: file, clips: selectedClips, videoStartOffset: task.video_start_offset,
         expectedDuration: task.video_duration, signal: controller.signal, onProgress: setExportProgress,
-        includeClipFiles: archiveMode,
       });
+      const byIndex = new Map(selectedClips.map(clip => [clip.clip_index, clip]));
+      const jobs = result.files.map(({ clipIndex, filename, blob }) => {
+        const clip = byIndex.get(clipIndex)!;
+        return { file: blob, key: crypto.randomUUID(), filename, clipId: clip.id, title: clip.title };
+      });
+      const replacedClips = new Set(jobs.map(job => job.clipId));
+      setArchives(rows => [
+        ...rows.filter(row => row.failed && !replacedClips.has(row.job.clipId ?? '')),
+        ...jobs.map(job => ({ job, status: '等待上传' })),
+      ]);
       setExportOpen(false);
-      if (archiveMode) {
-        const byIndex = new Map(selectedClips.map(clip => [clip.clip_index, clip]));
-        const jobs = result.files.flatMap(({ clipIndex, filename, blob }) => {
-          const clip = byIndex.get(clipIndex);
-          return clip ? [{ file: blob, key: crypto.randomUUID(), filename, clipId: clip.id, title: clip.title }] : [];
-        });
-        setArchives(jobs.map(job => ({ job, status: '等待上传' })));
-        if (result.failed.length) setExportMessage('裁切失败 ' + result.failed.length + ' 段，已生成的片段继续归档。');
-        void saveArchives(jobs);
-      } else if (result.blob) {
-        downloadBlob(result.blob, result.filename);
-        setExportMessage(summarizeLocalClipExport(result));
+      const clipWarning = result.failed.length ? '裁切失败 ' + result.failed.length + ' 段，成功的片段继续归档。' : '';
+      setExportMessage(clipWarning);
+      void saveArchives(jobs);
+
+      if (downloadCopy) {
+        try {
+          if (selectedClips.length === 1) {
+            downloadBlob(jobs[0].file, jobs[0].filename);
+          } else {
+            const entries = await Promise.all(jobs.map(async job => [job.filename, new Uint8Array(await job.file.arrayBuffer())] as const));
+            const bytes = new Uint8Array(zipSync(Object.fromEntries(entries)));
+            downloadBlob(new Blob([bytes.buffer], { type: 'application/zip' }), buildClipArchiveName(task.video_filename));
+          }
+        } catch {
+          setExportMessage([clipWarning, '本地下载失败，素材归档继续。'].filter(Boolean).join(' '));
+        }
       }
     } catch (problem) {
       setExportMessage(controller.signal.aborted ? '已取消裁切。' : apiMessage(problem, '裁切失败。'));
@@ -308,6 +337,7 @@ export default function TaskDetailPage() {
                     </label>
                     <div className="clip-info">
                       <strong>{clip.title}</strong>{clip.summary && <p>{clip.summary}</p>}
+                      {archivedClips[clip.id] && <Link className="btn-quiet" to={'/assets/' + archivedClips[clip.id]}>查看已归档素材</Link>}
                       <details>
                         <summary>片段详情与编辑</summary>
                         <ClipCard clip={clip} videoStartOffset={task.video_start_offset} onSaved={updated => mergeClips([updated])} />
@@ -319,15 +349,12 @@ export default function TaskDetailPage() {
             </div>}
         </section>
         <aside className="surface work-sidebar">
-          <div className="section-heading"><h2>本地导出</h2><StudioIcon name="download" /></div>
+          <div className="section-heading"><h2>裁切与归档</h2><StudioIcon name="download" /></div>
           <div className="work-body form-stack">
-            <p>已选 <strong>{selectedClips.length}</strong> 个片段。导出时请选择原视频。</p>
-            <button className="btn-primary" disabled={!selectedClips.length || savingSelection || exporting} onClick={() => {
-              setExportMessage(''); setArchiveMode(false); setExportOpen(true);
-            }}>裁切并下载</button>
-            <button className="btn-secondary" disabled={!selectedClips.length || savingSelection || exporting || archiving} onClick={() => {
-              setExportMessage(''); setArchiveMode(true); setExportOpen(true);
-            }}>保存到素材中心</button>
+            <p>已选 <strong>{selectedClips.length}</strong> 个片段。裁切后的成品自动保存到素材中心。</p>
+            <button className="btn-primary" disabled={!selectedClips.length || savingSelection || exporting || archiving} onClick={() => {
+              setExportMessage(''); setExportOpen(true);
+            }}>裁切并保存到素材中心</button>
             {archives.length > 0 && <ul className="form-stack" aria-live="polite">{archives.map(({ job, status, id, failed }) =>
               <li key={job.key} className="form-stack">
                 <strong className="break-all">{job.filename}</strong><span className={failed ? 'form-error' : 'muted'}>{status}</span>
@@ -356,7 +383,7 @@ export default function TaskDetailPage() {
         </div>
       </section>}
       {exportOpen && <LocalClipExportModal taskFilename={task.video_filename} clipCount={selectedClips.length}
-        exporting={exporting} exportMessage={exportMessage} progress={exportProgress} archive={archiveMode}
+        exporting={exporting} exportMessage={exportMessage} progress={exportProgress}
         onClose={() => { if (!exporting) setExportOpen(false); }} onConfirm={exportClips} onCancelExport={() => clipExport.current?.abort()} />}
     </>
   );

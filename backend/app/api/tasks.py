@@ -14,8 +14,9 @@ from sqlalchemy.orm import selectinload
 
 from app.api.auth import current_owner
 from app.api.upload import owned_upload, utcnow
+from app.assets.models import Asset, AssetRelation
 from app.db import async_session, get_db
-from app.models.database import AudioUpload, Task
+from app.models.database import AudioUpload, Clip, Task
 from app.models.schemas import ClipResponse, TaskListItem, TaskResponse
 from app.services.supplemental_clips import supplemental_clips
 
@@ -108,6 +109,31 @@ async def list_tasks(
 @router.get("/{task_id}", response_model=TaskResponse)
 async def get_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     return task_detail(await owned_task(db, task_id, owner, clips=True))
+
+
+@router.get("/{task_id}/clip-assets", response_model=dict[UUID, UUID])
+async def clip_assets(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    await owned_task(db, task_id, owner)
+    rows = await db.execute(
+        select(Clip.id, Asset.id)
+        .select_from(Clip)
+        .join(AssetRelation, AssetRelation.related_id == Clip.id)
+        .join(Asset, Asset.id == AssetRelation.asset_id)
+        .where(
+            Clip.task_id == task_id,
+            AssetRelation.owner_id == owner,
+            AssetRelation.related_type == "clip",
+            AssetRelation.relation_type == "derived_from",
+            Asset.owner_id == owner,
+            Asset.status == "active",
+            Asset.category == "video_clip",
+        )
+        .order_by(Asset.created_at.desc(), Asset.id.desc())
+    )
+    latest = {}
+    for clip_id, asset_id in rows:
+        latest.setdefault(clip_id, asset_id)
+    return latest
 
 
 @router.get("/{task_id}/transcript")

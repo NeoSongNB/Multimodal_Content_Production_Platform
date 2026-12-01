@@ -14,10 +14,10 @@ env = asset_test_env
 
 
 @pytest.mark.asyncio
-async def test_video_saves_share_original_source_folder_and_separate_same_minute_tasks(env):
+async def test_video_saves_share_original_source_folder_and_separate_same_name_tasks(env):
     client, sessions, postgres = env
     headers, owner = await account(client, sessions, "folder-video")
-    created = datetime(2026, 11, 30, 16, 5, 59)  # UTC, next day in Beijing
+    created = datetime(2026, 11, 30, 16, 5, 59)
     audio_id = uuid4()
     task_ids = [uuid4(), uuid4()]
     clip_ids = [uuid4() for _ in range(4)]
@@ -65,8 +65,8 @@ async def test_video_saves_share_original_source_folder_and_separate_same_minute
     assert other_folder != folder
     folders = (await client.get("/api/v1/folders", headers=headers)).json()
     assert {item["id"]: item["name"] for item in folders} == {
-        folder: "原始视频剪裁 · 2026/12/01/00/05",
-        other_folder: "原始视频剪裁（2） · 2026/12/01/00/05",
+        folder: "原始视频剪裁",
+        other_folder: "原始视频剪裁（2）",
     }
     renamed = await client.patch(f"/api/v1/folders/{folder}", headers=headers, json={"name": "我改过的归档名"})
     assert renamed.status_code == 200
@@ -103,8 +103,7 @@ async def test_article_cover_and_illustration_share_selected_topic_folder(env):
     assert await output.store_image(str(workflow_id), 0, PNG) == assets[0]
     folders = (await client.get("/api/v1/folders", headers=headers)).json()
     assert len(folders) == 1
-    suffix = " · 2026/12/01/09/02"
-    assert folders[0]["name"] == topic[:100 - len(suffix)] + suffix
+    assert folders[0]["name"] == topic[:100]
     results = await client.get("/api/v1/assets", headers=headers, params={"folder_id": folders[0]["id"]})
     assert {(item["id"], item["category"]) for item in results.json()["items"]} == {
         (assets[0], "cover"), (assets[1], "illustration"),

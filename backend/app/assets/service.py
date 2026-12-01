@@ -3,12 +3,11 @@
 import asyncio
 import hashlib
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from itertools import count
 from pathlib import Path, PureWindowsPath
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
-from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -23,7 +22,6 @@ from .schemas import AssetDetail, AssetView, RelationView, UploadCompleted, Uplo
 from .storage import MIME_EXTENSIONS, get_storage, storage_call
 
 logger = logging.getLogger(__name__)
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def object_key(prefix, owner, mime):
@@ -135,16 +133,14 @@ class AssetService:
             if original and original != ".mp3":
                 filename = original
         title = PureWindowsPath(filename).stem
-        return await self.workflow_folder("video_task", task.id, title, task.created_at)
+        return await self.workflow_folder("video_task", task.id, title)
 
     async def workflow_folder(
         self, source: Literal["video_task", "content_workflow"], source_id: UUID,
-        title: str, created_at: datetime,
+        title: str,
     ) -> UUID:
         # The workflow identity survives folder rename and move operations.
         folder_id = uuid5(self.owner, f"asset-folder:{source}:{source_id}")
-        stamp = created_at.replace(tzinfo=UTC) if created_at.tzinfo is None else created_at
-        timestamp = stamp.astimezone(SHANGHAI).strftime("%Y/%m/%d/%H/%M")
         base = " ".join(title.split()) or ("视频" if source == "video_task" else "图文选题")
         label_suffix = "剪裁" if source == "video_task" else ""
         existing = select(AssetFolder.id).where(
@@ -155,7 +151,7 @@ class AssetService:
             if await self.db.scalar(existing):
                 return folder_id
             copy_suffix = f"（{number}）" if number > 1 else ""
-            suffix = f"{label_suffix}{copy_suffix} · {timestamp}"
+            suffix = label_suffix + copy_suffix
             name = base[:100 - len(suffix)].rstrip() + suffix
             # Either the workflow ID or the root folder name can conflict.
             created = await self.db.scalar(insert_folder(AssetFolder).values(
