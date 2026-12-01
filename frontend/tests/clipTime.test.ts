@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { formatClipTime, getClipDisplayRange, groupTranscriptByClip } from '../src/utils/clipTime.ts';
+import { formatClipRange, formatClipTime, getClipDisplayRange, groupTranscriptByClip } from '../src/utils/clipTime.ts';
 
 test('音频直传任务会把容器偏移换算回剪映时间', () => {
   const range = getClipDisplayRange({
@@ -80,4 +80,9 @@ test('没有候选片段时保留全文，已生成的片段使用其已有的�
   const clip = { id: 'existing', title: '已生成片段', start_time: 5, end_time: 8, download_url: '/clip.mp4' };
   const { groups: existing } = groupTranscriptByClip(transcript, [clip], 100);
   assert.deepEqual(existing[0].lines, unassigned);
+});
+
+test('亚秒片段保留毫秒范围，普通片段保持原有格式', () => {
+  assert.equal(formatClipRange(379.13, 379.49), '6:19.130 – 6:19.490');
+  assert.equal(formatClipRange(0, 34.49), '0:00 – 0:34');
 });

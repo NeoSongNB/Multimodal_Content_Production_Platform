@@ -186,7 +186,7 @@ export default function ClipCard({
             <div className="text-xs text-slate-600 mb-1">内容分类</div>
             <div className="text-sm font-medium text-emerald-700">{clip.clip_type}</div>
           </div>
-          <div className="flex-1 bg-slate-50 rounded-lg p-3 border border-slate-200">
+          {!clip.is_supplemental && <div className="flex-1 bg-slate-50 rounded-lg p-3 border border-slate-200">
             <div className="text-xs text-slate-600 mb-1">爆款指数 (1-10)</div>
             <div className="flex items-center gap-1">
               <span className="text-sm font-bold text-amber-700 mr-1">{clip.virality_score}</span>
@@ -198,7 +198,7 @@ export default function ClipCard({
                 ))}
               </div>
             </div>
-          </div>
+          </div>}
         </div>
 
         {/* 摘要 */}

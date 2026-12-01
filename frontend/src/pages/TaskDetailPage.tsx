@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import ClipCard from '../components/ClipCard';
 import ClipTranscript from '../components/ClipTranscript';
@@ -6,13 +6,13 @@ import LocalClipExportModal from '../components/LocalClipExportModal';
 import StudioIcon from '../components/StudioIcon';
 import VideoStatus from '../components/VideoStatus';
 import {
-  apiMessage, apiStatus, getClips, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
+  apiMessage, apiStatus, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
   type TranscriptSegment,
 } from '../services/api';
 import { archiveFile, assetError, type UploadJob } from '../services/assets';
 import { exportVideoClipsLocally, type LocalClipExportProgress } from '../services/videoClipExporter';
 import type { TaskClip, TaskDetail } from '../types/task';
-import { formatClipTime, getClipDisplayRange } from '../utils/clipTime';
+import { formatClipRange, getClipDisplayRange } from '../utils/clipTime';
 import { summarizeLocalClipExport } from '../utils/localClipExport';
 import { formatCreatedAt, formatTaskDuration } from '../utils/taskTime';
 
@@ -70,7 +70,6 @@ export default function TaskDetailPage() {
     const terminal = (status: string) => ['completed', 'failed'].includes(status);
     async function refresh() {
       const fresh = await getTask(taskId);
-      if (fresh.status === 'completed') fresh.clips = await getClips(taskId);
       if (!controller.signal.aborted) { setTask(fresh); setConnectionBusy(false); }
       return terminal(fresh.status);
     }
@@ -293,25 +292,29 @@ export default function TaskDetailPage() {
           {task.clips.length === 0 ? <div className="empty-state"><StudioIcon name="video" /><h3>本次没有可用片段</h3>
             <p>可查看下方的转录结果，或选择其他视频新建任务。</p></div> :
             <div className="clip-list">
-              {task.clips.map(clip => {
+              {task.clips.map((clip, index) => {
                 const range = getClipDisplayRange({
                   startTime: clip.start_time, endTime: clip.end_time, videoStartOffset: task.video_start_offset,
                   hasGeneratedClip: Boolean(clip.download_url),
                 });
-                return <div className="clip-row" key={clip.id} id={'clip-' + clip.id}>
-                  <label className="clip-select">
-                    <input type="checkbox" aria-label={'选择片段 ' + clip.title} checked={Boolean(clip.is_selected)} disabled={savingSelection || exporting}
-                      onChange={event => { void selectClips([clip.id], event.target.checked); }} />
-                    <span className="time-range">{formatClipTime(range.startTime)} – {formatClipTime(range.endTime)}</span>
-                  </label>
-                  <div className="clip-info">
-                    <strong>{clip.title}</strong><p>{clip.summary}</p>
-                    <details>
-                      <summary>片段详情与编辑</summary>
-                      <ClipCard clip={clip} videoStartOffset={task.video_start_offset} onSaved={updated => mergeClips([updated])} />
-                    </details>
+                return <Fragment key={clip.id}>
+                  {clip.is_supplemental && !task.clips[index - 1]?.is_supplemental &&
+                    <div className="section-heading"><h3>候选外片段</h3></div>}
+                  <div className="clip-row" id={'clip-' + clip.id}>
+                    <label className="clip-select">
+                      <input type="checkbox" aria-label={'选择片段 ' + clip.title} checked={Boolean(clip.is_selected)} disabled={savingSelection || exporting}
+                        onChange={event => { void selectClips([clip.id], event.target.checked); }} />
+                      <span className="time-range">{formatClipRange(range.startTime, range.endTime)}</span>
+                    </label>
+                    <div className="clip-info">
+                      <strong>{clip.title}</strong>{clip.summary && <p>{clip.summary}</p>}
+                      <details>
+                        <summary>片段详情与编辑</summary>
+                        <ClipCard clip={clip} videoStartOffset={task.video_start_offset} onSaved={updated => mergeClips([updated])} />
+                      </details>
+                    </div>
                   </div>
-                </div>;
+                </Fragment>;
               })}
             </div>}
         </section>

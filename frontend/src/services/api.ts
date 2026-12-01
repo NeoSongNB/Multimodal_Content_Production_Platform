@@ -84,7 +84,12 @@ export async function getTasks(page = 1) {
 
 export async function getTask(taskId: string): Promise<TaskDetail> {
   const { data } = await api.get<TaskDetail>(`/video-tasks/${taskId}`);
-  return normalizeTaskDetailResponse(data);
+  const task = normalizeTaskDetailResponse(data);
+  if (task.status === 'completed' && !task.clips.some(clip => clip.is_supplemental)) {
+    const { data: extraClips } = await api.post<TaskClip[]>(`/video-tasks/${taskId}/clips/supplemental`);
+    task.clips = [...task.clips, ...extraClips];
+  }
+  return task;
 }
 
 export async function getClips(taskId: string) {

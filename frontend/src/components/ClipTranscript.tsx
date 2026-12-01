@@ -1,6 +1,6 @@
 import type { TranscriptSegment } from '../services/api';
 import type { TaskClip } from '../types/task';
-import { formatClipTime, groupTranscriptByClip } from '../utils/clipTime';
+import { formatClipRange, formatClipTime, groupTranscriptByClip } from '../utils/clipTime';
 
 function TranscriptLines({ lines }: { lines: TranscriptSegment[] }) {
   return <ol className="transcript">
@@ -24,7 +24,7 @@ export default function ClipTranscript({ transcript, clips, videoStartOffset }: 
       <details className="transcript-group" key={clip.id} open={index === 0}>
         <summary>
           <strong>{clip.title}</strong>{' '}
-          <span className="time-range">{formatClipTime(range.startTime)} – {formatClipTime(range.endTime)}</span>
+          <span className="time-range">{formatClipRange(range.startTime, range.endTime)}</span>
         </summary>
         {lines.length ? <TranscriptLines lines={lines} /> : <p className="muted">此片段暂无转录文字。</p>}
       </details>

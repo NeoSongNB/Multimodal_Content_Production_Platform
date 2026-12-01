@@ -40,6 +40,7 @@ class ClipResponse(BaseModel):
     suggested_caption: str
     tags: list[str] = Field(default_factory=list)
     is_selected: bool = False
+    is_supplemental: bool = False
     file_key: str | None = None
     download_url: str | None = None
     viral_titles: list[str] | None = None

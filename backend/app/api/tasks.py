@@ -16,7 +16,8 @@ from app.api.auth import current_owner
 from app.api.upload import owned_upload, utcnow
 from app.db import async_session, get_db
 from app.models.database import AudioUpload, Task
-from app.models.schemas import TaskListItem, TaskResponse
+from app.models.schemas import ClipResponse, TaskListItem, TaskResponse
+from app.services.supplemental_clips import supplemental_clips
 
 router = APIRouter(prefix="/api/v1/video-tasks", tags=["video-tasks"])
 ACTIVE = {"pending", "processing", "transcribing", "analyzing", "saving_results"}
@@ -113,6 +114,21 @@ async def get_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Depen
 async def get_transcript(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     task = await owned_task(db, task_id, owner)
     return {"task_id": task.id, "segments": task.transcript_json or []}
+
+
+@router.post("/{task_id}/clips/supplemental", response_model=list[ClipResponse])
+async def ensure_supplemental_clips(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    task = await owned_task(db, task_id, owner, lock=True, clips=True)
+    if public_status(task.status) != "completed":
+        raise HTTPException(409, "任务尚未完成")
+    existing = [clip for clip in task.clips if clip.is_supplemental]
+    if existing:
+        return existing
+    extra_clips = supplemental_clips(task, task.clips)
+    if extra_clips:
+        db.add_all(extra_clips)
+        await db.commit()
+    return extra_clips
 
 
 @router.patch("/{task_id}", response_model=TaskResponse)

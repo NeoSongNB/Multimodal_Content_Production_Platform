@@ -9,6 +9,7 @@ from sqlalchemy import delete, select
 from app.db import async_session
 from app.models.database import AudioUpload, Clip, Task, TaskStatus
 from app.services.analyzer import ClipAnalysisError, ClipAnalyzer
+from app.services.supplemental_clips import supplemental_clips
 from app.services.task_progress import update_task_progress
 from app.services.transcriber import TranscriptionError, get_transcriber
 
@@ -67,17 +68,13 @@ async def run_video_pipeline(task_id: str):
             await update_task_progress(db, task, 60, "正在分析候选片段", TaskStatus.analyzing.value)
             failure = "片段分析失败，请检查模型配置或重试"
             plans = await ClipAnalyzer().analyze(transcript)
-            if not plans:
-                failure = "语音转录已完成，未生成可用的候选片段。"
-                raise ValueError(failure)
-
             failure = "保存片段结果失败，请重试"
             await update_task_progress(db, task, 95, "正在保存片段", TaskStatus.saving_results.value)
             task = await db.scalar(visible_task.with_for_update().execution_options(populate_existing=True))
             if task is None:
                 return
             await db.execute(delete(Clip).where(Clip.task_id == task_uuid))
-            db.add_all([
+            candidates = [
                 Clip(
                     task_id=task_uuid, clip_index=plan["clip_id"],
                     title=plan.get("title", f"切片 {index + 1}"),
@@ -88,10 +85,15 @@ async def run_video_pipeline(task_id: str):
                     suggested_caption=plan.get("suggested_caption", ""), tags=plan.get("tags", []),
                 )
                 for index, plan in enumerate(plans)
-            ])
+            ]
+            extra_clips = supplemental_clips(task, candidates)
+            if not candidates and not extra_clips:
+                failure = "语音转录已完成，未生成可用的片段。"
+                raise ValueError(failure)
+            db.add_all([*candidates, *extra_clips])
             task.error_message = None
             await update_task_progress(
-                db, task, 100, f"已识别 {len(plans)} 个片段", TaskStatus.completed.value
+                db, task, 100, f"已准备 {len(candidates) + len(extra_clips)} 个片段", TaskStatus.completed.value
             )
         except Exception as error:
             if isinstance(error, (TranscriptionError, ClipAnalysisError)):

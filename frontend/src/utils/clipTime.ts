@@ -37,17 +37,21 @@ export function getClipDisplayRange({
   };
 }
 
-export function formatClipTime(seconds: number): string {
+export function formatClipTime(seconds: number, showMilliseconds = false): string {
   const safeSeconds = Math.max(0, seconds);
-  const h = Math.floor(safeSeconds / 3600);
-  const m = Math.floor((safeSeconds % 3600) / 60);
-  const s = Math.floor(safeSeconds % 60);
+  const milliseconds = Math.round(safeSeconds * 1000);
+  const wholeSeconds = Math.floor(showMilliseconds ? milliseconds / 1000 : safeSeconds);
+  const h = Math.floor(wholeSeconds / 3600);
+  const m = Math.floor((wholeSeconds % 3600) / 60);
+  const s = wholeSeconds % 60;
+  const minutes = h > 0 ? `${h}:${m.toString().padStart(2, '0')}` : String(m);
+  const fraction = showMilliseconds ? `.${(milliseconds % 1000).toString().padStart(3, '0')}` : '';
+  return `${minutes}:${s.toString().padStart(2, '0')}${fraction}`;
+}
 
-  if (h > 0) {
-    return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  }
-
-  return `${m}:${s.toString().padStart(2, '0')}`;
+export function formatClipRange(start: number, end: number): string {
+  const showMilliseconds = end - start < 1;
+  return `${formatClipTime(start, showMilliseconds)} – ${formatClipTime(end, showMilliseconds)}`;
 }
 
 export function groupTranscriptByClip(
