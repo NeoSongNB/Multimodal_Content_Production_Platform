@@ -36,10 +36,11 @@ function assetLocation(folderId: string | null, assetId?: string) {
 function AssetThumbnail({ asset }: { asset: Asset }) {
   const container = useRef<HTMLSpanElement>(null);
   const [preview, setPreview] = useState<{ url: string } | 'unavailable'>();
+  const video = asset.media_type === 'video';
 
   useEffect(() => {
     const target = container.current;
-    if (!target || asset.media_type !== 'image') return;
+    if (!target) return;
     const controller = new AbortController();
     const load = () => {
       void getAssetUrl(asset.id, false, controller.signal).then((url) => {
@@ -59,19 +60,20 @@ function AssetThumbnail({ asset }: { asset: Asset }) {
     }, { rootMargin: '160px' });
     observer.observe(target);
     return () => { observer.disconnect(); controller.abort(); };
-  }, [asset.id, asset.media_type]);
+  }, [asset.id]);
 
   return <span ref={container} className="relative grid aspect-[4/3] place-items-center overflow-hidden bg-slate-100 text-slate-600">
-    {asset.media_type === 'video' ? <span className="grid justify-items-center gap-1 text-xs">
-      <StudioIcon name="video" />视频
-    </span> : preview === 'unavailable' ? <span className="grid justify-items-center gap-1 px-2 text-center text-xs">
-      <StudioIcon name="assets" />暂无法预览
-    </span> : <>
-      <StudioIcon name="assets" />
-      {preview && <img src={preview.url} alt="" loading="lazy" decoding="async" crossOrigin="anonymous"
+    {preview === 'unavailable' ? <span className="grid justify-items-center gap-1 px-2 text-center text-xs">
+      <StudioIcon name={video ? 'video' : 'assets'} />暂无法预览
+    </span> : !preview ? <StudioIcon name={video ? 'video' : 'assets'} /> : video ? <>
+      <video src={preview.url + '#t=0.01'} preload="metadata" muted playsInline crossOrigin="anonymous"
+        aria-hidden="true" tabIndex={-1} className="absolute inset-0 h-full w-full object-contain"
+        onError={() => setPreview('unavailable')} />
+      <span className="pointer-events-none absolute grid h-9 w-9 place-items-center rounded-full bg-slate-950/75 text-white"
+        aria-hidden="true"><StudioIcon name="play" /></span>
+    </> : <img src={preview.url} alt="" loading="lazy" decoding="async" crossOrigin="anonymous"
         className="absolute inset-0 h-full w-full bg-slate-100 object-contain"
         onError={() => setPreview('unavailable')} />}
-    </>}
   </span>;
 }
 
@@ -412,7 +414,7 @@ export default function AssetPage() {
                 <input type="radio" name="asset-view" value={mode} className="peer sr-only" checked={view === mode} onChange={() => setView(mode)} />
                 <span className="flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm font-medium hover:bg-slate-100 peer-checked:bg-violet-100 peer-checked:text-violet-900 peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-violet-700 [&>svg]:h-4 [&>svg]:w-4">
                   <StudioIcon name={mode === 'names' ? 'list' : 'grid'} />
-                  {mode === 'names' ? '名称列表' : '图片预览'}
+                  {mode === 'names' ? '名称列表' : '缩略预览'}
                 </span>
               </label>)}
             </fieldset>

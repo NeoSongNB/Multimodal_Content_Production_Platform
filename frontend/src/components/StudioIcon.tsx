@@ -1,6 +1,7 @@
 const paths = {
   studio: 'M4 4h16v16H4zM4 10h16m-6 0v10',
   video: 'M15 10l5-3v10l-5-3M4 6h11v12H4z',
+  play: 'm9 5 11 7-11 7z',
   assets: 'M3 7h18v13H3zM3 7l2-3h6l2 3M8 15l3-3 2 2 2-2 3 3',
   folder: 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   chevron: 'm9 6 6 6-6 6',
