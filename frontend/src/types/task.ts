@@ -1,33 +1,3 @@
-export type SceneMode = 'livestream' | 'interview' | 'lecture';
-
-export interface SceneModeOption {
-  value: SceneMode;
-  label: string;
-  description: string;
-  icon: string;
-}
-
-export const SCENE_MODE_OPTIONS: SceneModeOption[] = [
-  {
-    value: 'livestream',
-    label: '直播回放',
-    description: '从直播中找高能、搞笑、干货等爆款片段，30秒~3分钟短视频',
-    icon: '🎬',
-  },
-  {
-    value: 'interview',
-    label: '面试录像',
-    description: '按问答回合切分，每个切片3~5分钟，保留完整问答',
-    icon: '🎤',
-  },
-  {
-    value: 'lecture',
-    label: '课程讲座',
-    description: '按知识点切分，每个切片5~10分钟，保留完整讲解',
-    icon: '📚',
-  },
-];
-
 export interface SpecialEffect {
   time_point: string;
   effect: string;
@@ -66,7 +36,6 @@ export interface TaskListItem {
   status: string;
   video_filename: string;
   video_duration?: number | null;
-  scene_mode: SceneMode;
   progress: number;
   progress_message: string;
   created_at: string;

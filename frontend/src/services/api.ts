@@ -53,7 +53,6 @@ export interface TaskCreate {
   video_filename: string;
   video_start_offset?: number;
   video_duration: number;
-  scene_mode?: string;
 }
 
 export async function uploadAudio(

@@ -120,7 +120,7 @@
 | `services/task_runner.py` | 进程内 asyncio Worker | 保留任务调度机制 |
 | `workers/pipeline.py` | 音频 → ASR → LLM → Clip Plans | 保留核心 Pipeline |
 | `services/transcriber.py` | Groq Whisper 转录、长音频处理 | 保留 |
-| `services/analyzer.py` | 场景化 Prompt、片段分析 | 保留并扩展标签字段 |
+| `services/analyzer.py` | 基于转录内容的片段分析 | 保留并扩展标签字段 |
 | `services/task_progress.py` | 更新任务进度 | 保留 |
 
 #### 必须调整的地方
@@ -435,7 +435,7 @@ flowchart TD
 
 -   校验 `audio_upload_id` 属于当前用户。
 -   将音频上传记录与任务关联。
--   保存原视频文件名、视频时长、场景模式等元数据。
+-   保存原视频文件名、视频时长等元数据。
 -   创建状态为 `pending` 的 Task。
 
 注意：原视频文件名和时长是元数据，不代表原始视频已经上传到后端。
@@ -457,7 +457,7 @@ flowchart TD
 
 #### 第五步：LLM 分析
 
--   按场景选择 Prompt，例如直播、面试、讲座。
+-   根据转录内容推荐可独立观看的片段，以表达和主题的自然边界切分。
 -   将带时间戳的转录文本分批交给 LLM。
 -   识别值得保留的精彩片段。
 -   输出标题、摘要、类型、起止时间、推荐文案、传播价值分数等。
@@ -1022,8 +1022,7 @@ flowchart TD
   "audio_upload_id": "uuid",
   "video_filename": "直播回放.mp4",
   "video_duration": 5400,
-  "video_start_offset": 0,
-  "scene_mode": "livestream"
+  "video_start_offset": 0
 }
 ```
 
@@ -1035,7 +1034,6 @@ flowchart TD
 | `video_filename` | string | 原始视频文件名 |
 | `video_duration` | number | 原始视频时长，单位秒 |
 | `video_start_offset` | number | 视频 PTS 偏移 |
-| `scene_mode` | string | livestream/interview/lecture |
 
 响应：
 
@@ -1296,7 +1294,6 @@ data: {"status":"completed","progress":100,"message":"分析完成"}
 -   `video_filename`
 -   `video_duration`
 -   `video_start_offset`
--   `scene_mode`
 -   `status`
 -   `progress`
 -   `progress_message`

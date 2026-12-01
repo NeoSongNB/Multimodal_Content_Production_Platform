@@ -45,7 +45,7 @@ class AudioUpload(Base):
 
 
 class Task(Base):
-    """处理任务：一个直播视频对应一个 Task"""
+    """一个上传视频对应一个处理任务。"""
 
     __tablename__ = "tasks"
 
@@ -57,7 +57,6 @@ class Task(Base):
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     status: Mapped[str] = mapped_column(String(20), default=TaskStatus.pending.value)
-    scene_mode: Mapped[str] = mapped_column(String(30), default="livestream", server_default="livestream")
     video_filename: Mapped[str] = mapped_column(String(500))
     source_path: Mapped[str] = mapped_column(String(500))
     video_duration: Mapped[float | None] = mapped_column(Float, nullable=True)

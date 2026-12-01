@@ -1,6 +1,5 @@
 import { Link } from 'react-router-dom';
 import type { TaskListItem } from '../types/task';
-import { SCENE_MODE_OPTIONS } from '../types/task';
 import { formatTaskDuration } from '../utils/taskTime';
 
 export type TaskListItemProps = TaskListItem;
@@ -41,7 +40,6 @@ export default function TaskCard({
   const date = new Date(task.created_at);
   const formattedDate = `${date.getMonth() + 1}月${date.getDate()}日 ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
   const formattedDuration = formatTaskDuration(task.video_duration);
-  const sceneOption = SCENE_MODE_OPTIONS.find(o => o.value === task.scene_mode);
   const finishedMeta = formattedDuration
     ? `${formattedDate} · ${formattedDuration}`
     : formattedDate;
@@ -67,12 +65,6 @@ export default function TaskCard({
           <h3 className="font-semibold text-lg text-slate-200 truncate group-hover:text-violet-400 transition-colors">
             {task.video_filename}
           </h3>
-          {sceneOption && sceneOption.value !== 'livestream' && (
-            <span className="inline-flex items-center gap-1 mt-1 text-xs text-slate-500">
-              <span>{sceneOption.icon}</span>
-              <span>{sceneOption.label}</span>
-            </span>
-          )}
         </div>
         <div className="flex items-center gap-2">
           <span className={`px-2.5 py-1 rounded-md text-xs font-medium border whitespace-nowrap flex items-center gap-1.5 ${getStatusColor(task.status)}`}>

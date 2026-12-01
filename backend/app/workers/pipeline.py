@@ -6,10 +6,9 @@ from uuid import UUID
 
 from sqlalchemy import delete, select
 
-from app.config import settings
 from app.db import async_session
 from app.models.database import AudioUpload, Clip, Task, TaskStatus
-from app.services.analyzer import ClipAnalyzer
+from app.services.analyzer import ClipAnalysisError, ClipAnalyzer
 from app.services.task_progress import update_task_progress
 from app.services.transcriber import TranscriptionError, get_transcriber
 
@@ -26,7 +25,7 @@ async def run_video_pipeline(task_id: str):
 
         failure = "语音转录失败，请检查音频与 ASR 配置"
         try:
-            transcript = task.transcript_json if settings.uses_standard_asr else None
+            transcript = task.transcript_json
             if not transcript:
                 upload = await db.get(AudioUpload, task.audio_upload_id) if task.audio_upload_id else None
                 if upload is None or not Path(upload.storage_path).is_file():
@@ -58,11 +57,11 @@ async def run_video_pipeline(task_id: str):
                         segment["end"] = min(segment["end"], task.video_duration + max(0, start_offset))
 
                 task.transcript_json = transcript
-            await update_task_progress(db, task, 60, "正在分析精彩片段", TaskStatus.analyzing.value)
+            await update_task_progress(db, task, 60, "正在分析候选片段", TaskStatus.analyzing.value)
             failure = "片段分析失败，请检查模型配置或重试"
-            plans = await ClipAnalyzer(scene_mode=task.scene_mode).analyze(transcript)
+            plans = await ClipAnalyzer().analyze(transcript)
             if not plans:
-                failure = "未识别到符合条件的精彩片段"
+                failure = "语音转录已完成，未生成可用的候选片段。"
                 raise ValueError(failure)
 
             failure = "保存片段结果失败，请重试"
@@ -88,7 +87,7 @@ async def run_video_pipeline(task_id: str):
                 db, task, 100, f"已识别 {len(plans)} 个片段", TaskStatus.completed.value
             )
         except Exception as error:
-            if isinstance(error, TranscriptionError):
+            if isinstance(error, (TranscriptionError, ClipAnalysisError)):
                 failure = str(error)
             logger.exception("Video task failed for %s", task_id)
             await db.rollback()

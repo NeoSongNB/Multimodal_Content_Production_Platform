@@ -14,7 +14,6 @@ class TaskCreate(BaseModel):
     video_filename: str
     video_start_offset: float = 0.0  # 视频 PTS 偏移（秒），OBS 分段录制时非 0
     video_duration: float | None = None  # 原视频时长（秒）
-    scene_mode: str = "livestream"  # 场景模式：livestream / interview / lecture
 
 
 class TaskRename(BaseModel):
@@ -57,7 +56,6 @@ class TaskResponse(BaseModel):
     video_filename: str
     attempt_count: int = 0
     video_duration: float | None = None
-    scene_mode: str = "livestream"
     video_start_offset: float = 0.0
     progress: int
     progress_message: str
@@ -76,7 +74,6 @@ class TaskListItem(BaseModel):
     status: str
     video_filename: str
     video_duration: float | None = None
-    scene_mode: str = "livestream"
     progress: int
     progress_message: str
     created_at: datetime

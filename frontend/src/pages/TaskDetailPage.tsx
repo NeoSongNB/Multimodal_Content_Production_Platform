@@ -10,7 +10,7 @@ import {
 } from '../services/api';
 import { archiveFile, assetError, type UploadJob } from '../services/assets';
 import { exportVideoClipsLocally, type LocalClipExportProgress } from '../services/videoClipExporter';
-import { SCENE_MODE_OPTIONS, type TaskClip, type TaskDetail } from '../types/task';
+import type { TaskClip, TaskDetail } from '../types/task';
 import { formatClipTime, getClipDisplayRange } from '../utils/clipTime';
 import { summarizeLocalClipExport } from '../utils/localClipExport';
 import { formatCreatedAt, formatTaskDuration } from '../utils/taskTime';
@@ -43,6 +43,7 @@ export default function TaskDetailPage() {
   const [transcriptReload, setTranscriptReload] = useState(0);
   const active = Boolean(task && !['completed', 'failed'].includes(task.status));
   const ready = task?.status === 'completed';
+  const canViewTranscript = Boolean(task && ['analyzing', 'saving_results', 'completed', 'failed'].includes(task.status));
 
   useEffect(() => {
     let current = true;
@@ -98,7 +99,7 @@ export default function TaskDetailPage() {
   }, [taskId, active]);
 
   useEffect(() => {
-    if (!transcriptOpen || active) return;
+    if (!transcriptOpen || !canViewTranscript) return;
     const controller = new AbortController();
     void getTranscript(taskId, controller.signal).then(data => {
       if (!controller.signal.aborted) { setTranscript(data); setTranscriptError(''); }
@@ -106,7 +107,7 @@ export default function TaskDetailPage() {
       if (!controller.signal.aborted) setTranscriptError(apiMessage(problem, '无法读取转录。'));
     });
     return () => controller.abort();
-  }, [taskId, transcriptOpen, active, transcriptReload]);
+  }, [taskId, transcriptOpen, canViewTranscript, transcriptReload]);
 
   async function saveName() {
     if (!newName?.trim() || savingName) return;
@@ -256,7 +257,7 @@ export default function TaskDetailPage() {
             <button className="btn-primary" disabled={savingName}>保存</button>
             <button className="btn-secondary" type="button" disabled={savingName} onClick={() => setNewName(null)}>取消</button>
           </form>}
-          <p>{SCENE_MODE_OPTIONS.find(scene => scene.value === task.scene_mode)?.label}{duration ? ' · ' + duration : ''} · {formatCreatedAt(task.created_at)}</p>
+          <p>{duration && duration + ' · '}{formatCreatedAt(task.created_at)}</p>
         </div>
         <div className="button-row">
           <VideoStatus status={task.status} />
@@ -333,17 +334,21 @@ export default function TaskDetailPage() {
             {exportMessage && !exportOpen && <p role="status">{exportMessage}</p>}
             {selectedClips.length > 0 && !savingSelection && !exporting &&
               <Link className="btn-secondary" to={'/content/new?' + context.toString()}>用选中片段创作</Link>}
-            <details className="form-disclosure" onToggle={event => setTranscriptOpen(event.currentTarget.open)}>
-              <summary>查看转录</summary>
-              {transcriptError ? <div><p className="form-error" role="alert">{transcriptError}</p>
-                <button className="btn-quiet" onClick={() => { setTranscriptError(''); setTranscriptReload(value => value + 1); }}>重新加载</button></div> :
-                transcript ? transcript.length ? <ol className="transcript">
-                  {transcript.map((line, index) => <li key={index}><time>{formatClipTime(Math.max(0, line.start - task.video_start_offset))}</time><p>{line.text}</p></li>)}
-                </ol> : <p>没有可用的转录文本。</p> : <p role="status">正在读取转录…</p>}
-            </details>
           </div>
         </aside>
       </div>}
+      {canViewTranscript && <section className="surface work-panel">
+        <div className="work-body">
+          <details className="form-disclosure" onToggle={event => setTranscriptOpen(event.currentTarget.open)}>
+            <summary>查看转录</summary>
+            {transcriptError ? <div><p className="form-error" role="alert">{transcriptError}</p>
+              <button className="btn-quiet" onClick={() => { setTranscriptError(''); setTranscriptReload(value => value + 1); }}>重新加载</button></div> :
+              transcript ? transcript.length ? <ol className="transcript">
+                {transcript.map((line, index) => <li key={index}><time>{formatClipTime(Math.max(0, line.start - task.video_start_offset))}</time><p>{line.text}</p></li>)}
+              </ol> : <p>没有可用的转录文本。</p> : <p role="status">正在读取转录…</p>}
+          </details>
+        </div>
+      </section>}
       {exportOpen && <LocalClipExportModal taskFilename={task.video_filename} clipCount={selectedClips.length}
         exporting={exporting} exportMessage={exportMessage} progress={exportProgress} archive={archiveMode}
         onClose={() => { if (!exporting) setExportOpen(false); }} onConfirm={exportClips} onCancelExport={() => clipExport.current?.abort()} />}

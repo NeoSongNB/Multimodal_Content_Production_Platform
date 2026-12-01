@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import StudioIcon from '../components/StudioIcon';
 import VideoStatus from '../components/VideoStatus';
 import { apiMessage, deleteTask, getTasks } from '../services/api';
-import { SCENE_MODE_OPTIONS, type TaskListItem } from '../types/task';
+import type { TaskListItem } from '../types/task';
 import { shouldPollTaskList } from '../utils/taskPolling';
 import { formatCreatedAt, formatTaskDuration } from '../utils/taskTime';
 
@@ -75,10 +75,9 @@ export default function TaskListPage() {
             <Link className="btn-secondary" to="/upload">新建任务</Link>
           </div> :
           <div className="table-scroll"><table className="studio-table">
-            <thead><tr><th>任务名称</th><th>场景</th><th>时长</th><th>状态</th><th>创建时间</th><th><span className="sr-only">操作</span></th></tr></thead>
+            <thead><tr><th>任务名称</th><th>时长</th><th>状态</th><th>创建时间</th><th><span className="sr-only">操作</span></th></tr></thead>
             <tbody>{list.items.map(task => <tr key={task.id}>
               <td><Link className="table-title" to={'/tasks/' + task.id}><StudioIcon name="video" />{task.video_filename}</Link></td>
-              <td>{SCENE_MODE_OPTIONS.find(scene => scene.value === task.scene_mode)?.label ?? '—'}</td>
               <td className="tabular">{formatTaskDuration(task.video_duration) ?? '—'}</td>
               <td><VideoStatus status={task.status} /></td>
               <td className="tabular">{formatCreatedAt(task.created_at)}</td>

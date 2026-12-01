@@ -3,7 +3,6 @@ import { Link, useNavigate } from 'react-router-dom';
 import FileUploader from '../components/FileUploader';
 import StudioIcon from '../components/StudioIcon';
 import { apiMessage, apiStatus, createTask, type TaskCreate } from '../services/api';
-import { SCENE_MODE_OPTIONS, type SceneMode } from '../types/task';
 
 type Status = 'idle' | 'extracting' | 'uploading' | 'creating';
 
@@ -13,7 +12,6 @@ export default function UploadPage() {
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [sceneMode, setSceneMode] = useState<SceneMode>('livestream');
   const [uncertain, setUncertain] = useState<TaskCreate>();
   const submitting = useRef(false);
 
@@ -41,22 +39,12 @@ export default function UploadPage() {
       <Link className="back-link" to="/tasks"><StudioIcon name="back" />视频任务</Link>
       <header className="page-heading"><div><h1>新建视频任务</h1><p>原视频留在本机，只上传提取出的 MP3 音频。</p></div></header>
       <section className="surface editorial-form form-stack">
-        <fieldset className="choice-list">
-          <legend>视频场景</legend>
-          <div className="scene-options">
-            {SCENE_MODE_OPTIONS.map(scene => <label className="choice-row" key={scene.value}>
-              <input type="radio" name="scene" value={scene.value} checked={sceneMode === scene.value} disabled={busy}
-                onChange={() => setSceneMode(scene.value)} />
-              <span>{scene.label}</span>
-            </label>)}
-          </div>
-        </fieldset>
         <FileUploader disabled={busy} onUploadStart={() => {
           setError(''); setUncertain(undefined); setStatus('extracting'); setProgress(0); setMessage('正在准备本地裁切引擎');
         }} onProgress={(step, percent, label) => {
           setStatus(step); setProgress(percent); setMessage(label);
         }} onUploadSuccess={(file, uploadId, offset, duration) => {
-          void submit({ video_filename: file.name, audio_upload_id: uploadId, video_start_offset: offset, video_duration: duration, scene_mode: sceneMode });
+          void submit({ video_filename: file.name, audio_upload_id: uploadId, video_start_offset: offset, video_duration: duration });
         }} onUploadError={label => {
           setError(label); setStatus('idle'); setMessage('');
         }} onUploadCancelled={label => {

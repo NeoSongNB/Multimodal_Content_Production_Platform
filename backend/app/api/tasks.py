@@ -4,7 +4,6 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -31,7 +30,6 @@ class VideoTaskCreate(BaseModel):
     video_filename: str = Field(min_length=1, max_length=500)
     video_duration: float = Field(gt=0, allow_inf_nan=False)
     video_start_offset: float = Field(default=0, allow_inf_nan=False)
-    scene_mode: Literal["livestream", "interview", "lecture"] = "livestream"
 
 
 class VideoTaskRename(BaseModel):
@@ -132,11 +130,11 @@ async def retry_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Dep
     task = await owned_task(db, task_id, owner, lock=True, clips=True)
     if public_status(task.status) != "failed":
         raise HTTPException(409, "只能重试失败的任务")
-    upload = await db.get(AudioUpload, task.audio_upload_id) if task.audio_upload_id else None
-    if upload is None or not Path(upload.storage_path).is_file():
-        raise HTTPException(409, "音频不可用，请重新上传并创建任务")
+    if not task.transcript_json:
+        upload = await db.get(AudioUpload, task.audio_upload_id) if task.audio_upload_id else None
+        if upload is None or not Path(upload.storage_path).is_file():
+            raise HTTPException(409, "音频不可用，请重新上传并创建任务")
     reset_task_for_retry(task)
-    task.transcript_json = None
     await db.commit()
     return task_detail(task)
 
