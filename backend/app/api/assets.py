@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth import current_owner
 from app.assets.models import Asset, AssetFolder, AssetRelation, AssetSearchRecord, now
 from app.assets.schemas import (
-    AccessURL, AssetDetail, AssetList, AssetPatch, AssetView, BatchTags, Category,
+    AccessURL, AssetDetail, AssetList, AssetPatch, AssetView, BatchMove, BatchTags, Category,
     FolderInput, FolderView, RelationView, UploadCompleted, UploadInput, UploadPending,
 )
 from app.assets.service import AssetService
@@ -131,14 +131,29 @@ async def list_trash(assets: Assets, page: Annotated[int, Query(ge=1, le=10000)]
     return await page_of(assets, query, page, page_size)
 
 
-@router.post("/assets/batch-tags", status_code=204)
-async def batch_tags(data: BatchTags, assets: Assets):
-    ids = set(data.asset_ids)
+async def lock_active_assets(assets: AssetService, asset_ids: list[UUID]):
+    ids = set(asset_ids)
     rows = (await assets.db.scalars(select(Asset).where(
         Asset.id.in_(ids), Asset.owner_id == assets.owner, Asset.status == "active",
     ).order_by(Asset.id).with_for_update())).all()
     if len(rows) != len(ids):
         raise HTTPException(404, "部分素材不可用")
+    return rows
+
+
+@router.post("/assets/batch-move", status_code=204)
+async def batch_move(data: BatchMove, assets: Assets):
+    rows = await lock_active_assets(assets, data.asset_ids)
+    await assets.folder(data.folder_id, lock=True)
+    for row in rows:
+        row.folder_id = data.folder_id
+    await assets.db.commit()
+    return Response(status_code=204)
+
+
+@router.post("/assets/batch-tags", status_code=204)
+async def batch_tags(data: BatchTags, assets: Assets):
+    rows = await lock_active_assets(assets, data.asset_ids)
     removed = set(data.remove_tags)
     for row in rows:
         row.tags = list(dict.fromkeys(tag for tag in row.tags + data.add_tags if tag not in removed))

@@ -4,7 +4,7 @@ import StudioIcon from '../components/StudioIcon';
 import AssetArticleMatches from '../components/AssetArticleMatches';
 import api from '../services/api';
 import {
-  archiveFile, assetError, categoryName, folders, getAsset, getAssetUrl, listAssets,
+  archiveFile, assetError, categoryName, folders, getAsset, getAssetUrl, listAssets, moveAssets,
   type Asset, type AssetDetail, type AssetFolder, type UploadJob,
 } from '../services/assets';
 import './AssetPage.css';
@@ -202,6 +202,10 @@ export default function AssetPage() {
   const [view, setView] = useState<AssetView>('names');
   const [trash, setTrash] = useState(false);
   const [selection, setSelection] = useState<{ folder: string | null; ids: string[] }>();
+  const [moveTarget, setMoveTarget] = useState<string>();
+  const [moveBusy, setMoveBusy] = useState(false);
+  const [moveError, setMoveError] = useState('');
+  const [moved, setMoved] = useState<{ folderId: string | null; name: string; count: number }>();
   const [error, setError] = useState('');
   const [uploadStatus, setUploadStatus] = useState('');
   const [job, setJob] = useState<UploadJob | null>(null);
@@ -217,7 +221,10 @@ export default function AssetPage() {
   const pagination = listing?.scope === scope ? listing.data : undefined;
   const pages = pagination ? Math.max(1, Math.ceil(pagination.total / pagination.page_size)) : 1;
   const selected = selection?.folder === folder ? selection.ids : [];
-  const setSelected = (ids: string[]) => setSelection({ folder, ids });
+  function setSelected(ids: string[]) {
+    setSelection({ folder, ids });
+    if (!ids.length) closeMove();
+  }
   const filtering = Boolean(keyword.trim() || tag.trim() || media || category);
 
   const reload = () => setRefresh((value) => value + 1);
@@ -304,10 +311,37 @@ export default function AssetPage() {
     setPageState(undefined);
   }
 
+  function closeMove() {
+    setMoveTarget(undefined);
+    setMoveError('');
+  }
+
   function changeFolder() {
     clearFilters();
     setSelection(undefined);
+    setMoved(undefined);
+    closeMove();
     setError('');
+  }
+
+  async function submitMove(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!moveTarget || !selected.length || selected.length > 100 || moveBusy) return;
+    const folderId = moveTarget === 'root' ? null : moveTarget;
+    const name = folderName(folderId) || '根目录';
+    setMoveBusy(true);
+    setMoveError('');
+    setMoved(undefined);
+    try {
+      await moveAssets(selected, folderId);
+      setSelected([]);
+      setMoved({ folderId, name, count: selected.length });
+      reload();
+    } catch (error) {
+      setMoveError(assetError(error));
+    } finally {
+      setMoveBusy(false);
+    }
   }
 
   return <div className="space-y-5">
@@ -323,11 +357,14 @@ export default function AssetPage() {
       </label>
     </header>
     <div className="flex flex-wrap items-center gap-2" aria-live="polite">
-      <button className={button + ' aria-pressed:bg-violet-100'} aria-pressed={!trash} onClick={() => { setTrash(false); setPageState(undefined); setSelection(undefined); }}>素材库</button>
+      <button className={button + ' aria-pressed:bg-violet-100'} aria-pressed={!trash} onClick={() => {
+        setTrash(false); setPageState(undefined); setSelected([]);
+      }}>素材库</button>
       <button className={button + ' aria-pressed:bg-violet-100'} aria-pressed={trash} onClick={() => {
         setTrash(true);
         setPageState(undefined);
-        setSelection(undefined);
+        setSelected([]);
+        setMoved(undefined);
         if (assetId) navigate(returnTo);
       }}>回收站</button>
       {uploadStatus && <span className="text-sm text-slate-600">{uploadStatus}</span>}
@@ -381,11 +418,11 @@ export default function AssetPage() {
                   if (name?.trim()) void action(() => api.patch('/folders/' + folder, { name }));
                 }}>重命名文件夹</button>
                 <div className="min-w-0 max-w-full sm:max-w-64">
-                  <select className={input} aria-label="移动文件夹" value="" onChange={(e) => {
+                  <select className={input} aria-label="移动当前文件夹" value="" onChange={(e) => {
                     const parent = e.target.value;
                     if (parent) void action(() => api.patch('/folders/' + folder, { parent_id: parent === 'root' ? null : parent }));
                   }}>
-                    <option value="">移动文件夹</option>
+                    <option value="">移动当前文件夹</option>
                     {currentFolder.parent_id && <option value="root">移到根目录</option>}
                     {tree?.filter((item) => item.id !== currentFolder.parent_id
                       && !folderPath(item.id, folderIndex).some((part) => part.id === folder)).map((item) =>
@@ -400,13 +437,6 @@ export default function AssetPage() {
                   });
                 }}>删除空文件夹</button>
               </>}
-              {selected.length > 0 && (['添加', '移除'] as const).map((mode) => <button key={mode} className={button} onClick={() => {
-                const value = window.prompt(mode + '标签');
-                if (value?.trim()) void action(async () => {
-                  await api.post('/assets/batch-tags', { asset_ids: selected, [mode === '添加' ? 'add_tags' : 'remove_tags']: [value] });
-                  setSelected([]);
-                });
-              }}>批量{mode}标签（{selected.length}）</button>)}
             </div>
             <fieldset className="inline-flex max-w-full gap-0.5 rounded-lg border border-slate-200 bg-white p-1">
               <legend className="sr-only">素材显示方式</legend>
@@ -437,6 +467,45 @@ export default function AssetPage() {
                 </li>)}
               </ul>
             </section>)}
+          {moved && <div role="status" className="surface flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5 text-sm">
+            <span className="[overflow-wrap:anywhere]">已将 {moved.count} 项素材移到「{moved.name}」</span>
+            <Link className="font-medium text-violet-800 hover:underline" to={assetLocation(moved.folderId)} onClick={changeFolder}>查看目标文件夹</Link>
+          </div>}
+          {selected.length > 0 && <div className="surface space-y-3 p-3" aria-label="所选素材操作" role="group">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mr-1 text-sm font-semibold">已选 {selected.length} 项</span>
+              <button className={primary} type="button" aria-expanded={moveTarget !== undefined}
+                disabled={!tree || moveBusy || selected.length > 100}
+                onClick={() => moveTarget === undefined ? setMoveTarget('') : closeMove()}>移动所选素材</button>
+              {(['添加', '移除'] as const).map((mode) => <button key={mode} className={button} disabled={moveBusy} onClick={() => {
+                const value = window.prompt(mode + '标签');
+                if (value?.trim()) void action(async () => {
+                  await api.post('/assets/batch-tags', { asset_ids: selected, [mode === '添加' ? 'add_tags' : 'remove_tags']: [value] });
+                  setSelected([]);
+                });
+              }}>批量{mode}标签</button>)}
+              {selected.length > 100 && <p className="text-sm text-slate-600">每次最多移动 100 项，请减少勾选。</p>}
+            </div>
+            {moveTarget !== undefined && <form onSubmit={submitMove} className="space-y-2 border-t border-slate-200 pt-3">
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="grid min-w-0 max-w-full flex-1 basis-56 gap-1.5 text-sm sm:max-w-sm">
+                  目标文件夹
+                  <select className={input} autoFocus disabled={moveBusy} value={moveTarget}
+                    onChange={(event) => { setMoveTarget(event.target.value); setMoveError(''); }}>
+                    <option value="">请选择文件夹</option>
+                    {(folder || filtering) && <option value="root">根目录（未归档素材）</option>}
+                    {tree?.filter((item) => item.id !== folder).map((item) =>
+                      <option key={item.id} value={item.id}>{folderName(item.id)}</option>)}
+                  </select>
+                </label>
+                <button className={primary} disabled={!moveTarget || moveBusy || selected.length > 100}>
+                  {moveBusy ? '移动中…' : '确认移动'}
+                </button>
+                <button className={button} type="button" disabled={moveBusy} onClick={closeMove}>取消</button>
+              </div>
+              {moveError && <p role="alert" className="form-error">{moveError}</p>}
+            </form>}
+          </div>}
         </>}
         {(!currentListing || currentListing.error || items.length > 0 || filtering || trash || (tree && children.length === 0)) &&
           <section aria-label={heading} className="space-y-2.5">
@@ -455,7 +524,7 @@ export default function AssetPage() {
                   {items.map((item) => {
                     const title = item.title || item.filename;
                     const selectionControl = !trash && <input type="checkbox" aria-label={'选择 ' + title}
-                      checked={selected.includes(item.id)}
+                      checked={selected.includes(item.id)} disabled={moveBusy}
                       onChange={(e) => setSelected(e.target.checked ? [...selected, item.id] : selected.filter((id) => id !== item.id))} />;
                     const location = assetLocation(folder, item.id);
                     const current = assetId === item.id ? 'page' : undefined;
@@ -493,7 +562,8 @@ export default function AssetPage() {
           </section>}
         {articleQuery && <AssetArticleMatches key={articleQuery} keyword={articleQuery} />}
       </section>
-      {assetId && (detail?.id === assetId ? <AssetInspector key={assetId} asset={detail} tree={folderIndex} returnTo={returnTo} onChange={reload} /> :
+      {assetId && (detail?.id === assetId ? <AssetInspector key={assetId + ':' + (detail.folder_id ?? '')}
+        asset={detail} tree={folderIndex} returnTo={returnTo} onChange={reload} /> :
         <p role="status" className="text-sm text-slate-400">{detailError || '加载素材详情中...'}</p>)}
     </div>
   </div>;

@@ -78,6 +78,10 @@ export async function folders() {
   return (await api.get<AssetFolder[]>('/folders')).data;
 }
 
+export async function moveAssets(assetIds: string[], folderId: string | null) {
+  await api.post('/assets/batch-move', { asset_ids: assetIds, folder_id: folderId });
+}
+
 export interface UploadJob {
   file: Blob;
   filename: string;
