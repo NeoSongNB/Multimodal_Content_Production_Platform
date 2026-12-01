@@ -32,8 +32,15 @@ async def run_video_pipeline(task_id: str):
                     failure = "音频文件不可用，请重新上传"
                     raise ValueError(failure)
                 audio_path = upload.storage_path
-                await update_task_progress(db, task, 15, "正在转录音频", TaskStatus.transcribing.value)
-                transcript = await get_transcriber().transcribe(audio_path, audio_duration=task.video_duration)
+                await update_task_progress(db, task, 15, "正在准备转录音频", TaskStatus.transcribing.value)
+
+                async def report_transcription(message: str) -> None:
+                    if message != task.progress_message:
+                        await update_task_progress(db, task, task.progress, message)
+
+                transcript = await get_transcriber().transcribe(
+                    audio_path, audio_duration=task.video_duration, on_progress=report_transcription,
+                )
                 if not transcript:
                     failure = "未识别到语音内容"
                     raise ValueError(failure)

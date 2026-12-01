@@ -50,6 +50,10 @@ async def test_standard_submits_url_and_cleans_up_after_success_or_rejection(
     storage = MemoryAudioStorage()
     monkeypatch.setattr(transcriber, "get_tos_storage", lambda: storage)
     steps = []
+    progress = []
+
+    async def report(message):
+        progress.append(message)
 
     def reply(request):
         assert request.headers["X-Api-Key"] == "fixture"
@@ -70,9 +74,9 @@ async def test_standard_submits_url_and_cleans_up_after_success_or_rejection(
 
         assert request.headers["X-Api-Request-Id"] == "response-id"
         assert payload == {} and len(storage.objects) == 1
-        if len(steps) == 2:
+        if len(steps) in (2, 3):
             return httpx.Response(200, headers={"X-Api-Status-Code": "20000002"})
-        if len(steps) == 3:
+        if len(steps) == 4:
             return httpx.Response(200, headers={"X-Api-Status-Code": "20000001"})
         return httpx.Response(200, headers={"X-Api-Status-Code": "20000000"}, json={
             "result": {"utterances": [{"text": " 示例 ", "start_time": 120, "end_time": 1430}]},
@@ -86,13 +90,18 @@ async def test_standard_submits_url_and_cleans_up_after_success_or_rejection(
     instance = transcriber.get_transcriber()
     assert isinstance(instance, transcriber.DoubaoStandardTranscriber)
     if accepted:
-        result = await instance.transcribe(str(audio), audio_duration=5)
+        result = await instance.transcribe(str(audio), audio_duration=5, on_progress=report)
         assert result == [{"start": 0.12, "end": 1.43, "text": "示例"}]
-        assert steps == ["submit", "query", "query", "query"]
+        assert steps == ["submit", "query", "query", "query", "query"]
+        assert progress == [
+            "正在上传待转录音频", "正在提交豆包转录任务", "豆包已接收任务，正在等待识别状态",
+            "豆包语音服务正在排队", "豆包正在识别音频",
+        ]
     else:
         with pytest.raises(transcriber.TranscriptionError, match="45000030"):
-            await instance.transcribe(str(audio), audio_duration=5)
+            await instance.transcribe(str(audio), audio_duration=5, on_progress=report)
         assert steps == ["submit"]
+        assert progress == ["正在上传待转录音频", "正在提交豆包转录任务"]
     assert not storage.objects and len(storage.deleted) == 1
 
 

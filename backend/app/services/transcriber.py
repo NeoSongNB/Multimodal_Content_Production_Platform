@@ -6,6 +6,7 @@ import logging
 import os
 import subprocess
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ from app.config import settings
 from app.services.ffmpeg_tools import require_command
 
 logger = logging.getLogger(__name__)
+TranscriptionProgress = Callable[[str], Awaitable[None]]
 
 def _get_audio_duration(audio_path: str) -> float:
     """Read audio duration in seconds via ffprobe."""
@@ -101,6 +103,8 @@ class BaseTranscriber(ABC):
         self,
         audio_path: str,
         audio_duration: float | None = None,
+        *,
+        on_progress: TranscriptionProgress | None = None,
     ) -> list[dict]:
         """Return timestamped transcript segments."""
 
@@ -182,6 +186,8 @@ class GroqASRTranscriber(BaseTranscriber):
         self,
         audio_path: str,
         audio_duration: float | None = None,
+        *,
+        on_progress: TranscriptionProgress | None = None,
     ) -> list[dict]:
         chunk_minutes = max(1, settings.groq_asr_chunk_minutes)
         chunk_seconds = chunk_minutes * 60
@@ -194,6 +200,8 @@ class GroqASRTranscriber(BaseTranscriber):
             logger.info("Audio split into %s chunk(s) for Groq ASR", len(chunks))
             for index, (chunk_path, offset) in enumerate(chunks, start=1):
                 logger.info("Groq transcribing chunk %s/%s (offset=%.0fs)", index, len(chunks), offset)
+                if on_progress:
+                    await on_progress(f"正在转录音频（第 {index}/{len(chunks)} 段）")
                 for attempt in range(3):
                     try:
                         segments = await self._transcribe_single(chunk_path)
@@ -265,7 +273,10 @@ class DoubaoASRTranscriber(BaseTranscriber):
             raise RuntimeError(f"豆包语音识别失败（HTTP {response.status_code}，服务码 {code}）")
         return _doubao_segments(response)
 
-    async def transcribe(self, audio_path: str, audio_duration: float | None = None) -> list[dict]:
+    async def transcribe(
+        self, audio_path: str, audio_duration: float | None = None, *,
+        on_progress: TranscriptionProgress | None = None,
+    ) -> list[dict]:
         key = settings.volc_asr_api_key.strip()
         if not key:
             raise RuntimeError("请配置豆包语音 VOLC_ASR_API_KEY")
@@ -274,7 +285,9 @@ class DoubaoASRTranscriber(BaseTranscriber):
         with TemporaryDirectory(prefix="slice-asr-") as chunk_dir:
             chunks = await asyncio.to_thread(_split_audio, audio_path, chunk_seconds, audio_duration, chunk_dir)
             async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as client:
-                for filename, offset in chunks:
+                for index, (filename, offset) in enumerate(chunks, start=1):
+                    if on_progress:
+                        await on_progress(f"正在转录音频（第 {index}/{len(chunks)} 段）")
                     for segment in await self._transcribe_chunk(client, filename, key):
                         segments.append({
                             **segment, "start": segment["start"] + offset, "end": segment["end"] + offset,
@@ -297,7 +310,9 @@ class DoubaoStandardTranscriber(BaseTranscriber):
         code = code if code.isascii() and code.isdigit() and len(code) == 8 else "unknown"
         raise TranscriptionError(f"豆包标准版{phase}失败（HTTP {response.status_code}，服务码 {code}）")
 
-    async def _recognize(self, client, key: str, url: str, audio_format: str) -> list[dict]:
+    async def _recognize(
+        self, client, key: str, url: str, audio_format: str, on_progress: TranscriptionProgress | None = None,
+    ) -> list[dict]:
         headers = {
             "X-Api-Key": key, "X-Api-Resource-Id": self.RESOURCE_ID,
             "X-Api-Request-Id": str(uuid4()),
@@ -313,26 +328,40 @@ class DoubaoStandardTranscriber(BaseTranscriber):
         )
         self._check_response(response, "提交", {"20000000"})
         headers["X-Api-Request-Id"] = response.headers.get("X-Api-Request-Id") or headers["X-Api-Request-Id"]
+        if on_progress:
+            await on_progress("豆包已接收任务，正在等待识别状态")
+        pending_status = {
+            "20000001": "豆包正在识别音频",
+            "20000002": "豆包语音服务正在排队",
+        }
+        previous_code = None
         try:
             async with asyncio.timeout(self.QUERY_TIMEOUT_SECONDS):
                 while True:
                     await asyncio.sleep(self.QUERY_INTERVAL_SECONDS)
                     response = await client.post(f"{self.BASE_URL}/query", headers=headers, json={})
-                    code = self._check_response(response, "查询", {"20000000", "20000001", "20000002", "20000003"})
+                    code = self._check_response(response, "查询", {"20000000", "20000003", *pending_status})
                     if code == "20000000":
                         return _doubao_segments(response)
                     if code == "20000003":
                         return []
+                    if on_progress and code != previous_code:
+                        await on_progress(pending_status[code])
+                    previous_code = code
         except TimeoutError:
             raise TranscriptionError("豆包标准版查询超时，请检查任务后手动重试") from None
 
-    async def _transcribe_chunk(self, client, storage, audio: Path, key: str) -> list[dict]:
+    async def _transcribe_chunk(
+        self, client, storage, audio: Path, key: str, on_progress: TranscriptionProgress | None = None,
+    ) -> list[dict]:
         audio_format = audio.suffix.lower().lstrip(".")
         if audio_format not in self.AUDIO_TYPES:
             raise TranscriptionError("豆包标准版仅支持 MP3、WAV 和 OGG 音频")
         if not 0 < audio.stat().st_size <= 512 * 1024 * 1024:
             raise TranscriptionError("豆包标准版单段音频必须非空且不超过 512 MB")
 
+        if on_progress:
+            await on_progress("正在上传待转录音频")
         object_key = f"asr-staging/{uuid4().hex}.{audio_format}"
         upload = asyncio.create_task(storage_call(storage.put, object_key, audio, self.AUDIO_TYPES[audio_format]))
         try:
@@ -341,7 +370,9 @@ class DoubaoStandardTranscriber(BaseTranscriber):
             endpoint = urlsplit(url)
             if endpoint.scheme != "https" or not endpoint.hostname:
                 raise TranscriptionError("豆包标准版需要公网 HTTPS TOS 地址")
-            return await self._recognize(client, key, url, audio_format)
+            if on_progress:
+                await on_progress("正在提交豆包转录任务")
+            return await self._recognize(client, key, url, audio_format, on_progress)
         except asyncio.CancelledError:
             await asyncio.gather(upload, return_exceptions=True)
             raise
@@ -355,7 +386,10 @@ class DoubaoStandardTranscriber(BaseTranscriber):
             except HTTPException:
                 logger.warning("TOS ASR staging cleanup failed for %s", object_key)
 
-    async def transcribe(self, audio_path: str, audio_duration: float | None = None) -> list[dict]:
+    async def transcribe(
+        self, audio_path: str, audio_duration: float | None = None, *,
+        on_progress: TranscriptionProgress | None = None,
+    ) -> list[dict]:
         key = settings.volc_asr_api_key.strip()
         if not key:
             raise TranscriptionError("请配置豆包语音 VOLC_ASR_API_KEY")
@@ -368,8 +402,13 @@ class DoubaoStandardTranscriber(BaseTranscriber):
         with TemporaryDirectory(prefix="slice-asr-") as chunk_dir:
             chunks = await asyncio.to_thread(_split_audio, audio_path, chunk_seconds, audio_duration, chunk_dir)
             async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
-                for filename, offset in chunks:
-                    for entry in await self._transcribe_chunk(client, storage, Path(filename), key):
+                for index, (filename, offset) in enumerate(chunks, start=1):
+                    async def report(message: str, chunk_index: int = index) -> None:
+                        if on_progress:
+                            label = f"第 {chunk_index}/{len(chunks)} 段 · {message}" if len(chunks) > 1 else message
+                            await on_progress(label)
+
+                    for entry in await self._transcribe_chunk(client, storage, Path(filename), key, report):
                         segments.append({
                             **entry, "start": entry["start"] + offset, "end": entry["end"] + offset,
                         })

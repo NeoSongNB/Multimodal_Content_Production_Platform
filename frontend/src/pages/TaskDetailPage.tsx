@@ -43,6 +43,7 @@ export default function TaskDetailPage() {
   const [transcriptReload, setTranscriptReload] = useState(0);
   const active = Boolean(task && !['completed', 'failed'].includes(task.status));
   const ready = task?.status === 'completed';
+  const transcribing = task?.status === 'transcribing';
   const canViewTranscript = Boolean(task && ['analyzing', 'saving_results', 'completed', 'failed'].includes(task.status));
 
   useEffect(() => {
@@ -266,10 +267,11 @@ export default function TaskDetailPage() {
       </header>
       {error && <p className="form-error page-error" role="alert">{error}</p>}
       {!ready && <section className="surface work-panel">
-        <header className="section-heading"><h2>视频分析</h2>{active && <span className="tabular">{task.progress}%</span>}</header>
+        <header className="section-heading"><h2>视频分析</h2>{active && !transcribing && <span className="tabular">{task.progress}%</span>}</header>
         <div className="work-body form-stack">
           <p role="status">{task.error_message || task.progress_message}</p>
-          {active && <progress max={100} value={task.progress} aria-label="视频分析进度" />}
+          {active && <progress max={100} value={transcribing ? undefined : task.progress}
+            aria-label={transcribing ? '语音转录中' : '视频分析进度'} />}
           {task.status === 'pending' && queue !== null && <p className="muted">你前面有 {queue} 个待处理任务。</p>}
           {connectionBusy && active && <p className="muted" role="status">进度连接已断开，正在重新连接。</p>}
           {task.status === 'failed' && <div className="button-row">
