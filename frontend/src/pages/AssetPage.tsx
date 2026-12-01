@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import StudioIcon from '../components/StudioIcon';
+import AssetArticleMatches from '../components/AssetArticleMatches';
 import api from '../services/api';
 import {
   archiveFile, assetError, categoryName, folders, getAsset, getAssetUrl, listAssets,
@@ -288,6 +289,7 @@ export default function AssetPage() {
   const children = tree?.filter((item) => item.parent_id === folder) ?? [];
   const folderName = (id: string | null) => folderPath(id, folderIndex).map((item) => item.name).join(' / ');
   const showFolders = !trash && !filtering;
+  const articleQuery = !trash && !folder && !tag.trim() && !media && !category ? keyword.trim() : '';
   const thumbnails = !trash && view === 'previews';
   const heading = trash ? '回收站' : filtering ? '筛选结果' : folder ? '当前目录素材' : '未归档素材';
   const returnTo = assetLocation(folder);
@@ -356,7 +358,7 @@ export default function AssetPage() {
           </nav>
           <div className={'grid grid-cols-2 gap-2 ' + (assetId ? 'xl:grid-cols-[1.6fr_1fr_1fr_1fr]' : 'lg:grid-cols-[1.6fr_1fr_1fr_1fr]')}>
             <input className={input} aria-label={folder ? '搜索当前目录素材' : '搜索全部素材'}
-              placeholder={folder ? '搜索当前目录' : '搜索全部素材'} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+              placeholder={folder ? '搜索当前目录' : '搜索素材与文章'} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
             <input className={input} aria-label="按标签筛选" placeholder="标签" value={tag} onChange={(e) => setTag(e.target.value)} />
             <select aria-label="素材类型" className={input} value={media} onChange={(e) => setMedia(e.target.value)}>
               <option value="">所有类型</option><option value="video">视频</option><option value="image">图片</option>
@@ -445,7 +447,7 @@ export default function AssetPage() {
                 <p className="form-error">{currentListing.error}</p><button className={button} onClick={retry}>重新加载</button>
               </div> : items.length === 0 ?
                 <p className="surface px-4 py-6 text-sm text-slate-600">
-                  {trash ? '回收站为空。' : filtering ? '没有符合条件的素材。' : folder ? '这个文件夹暂无素材。' : '根目录暂无素材。'}
+                  {trash ? '回收站为空。' : filtering ? '没有匹配的图片或视频。' : folder ? '这个文件夹暂无素材。' : '根目录暂无素材。'}
                 </p> :
                 <ul className={thumbnails ? 'asset-preview-grid' : 'surface divide-y divide-slate-200'}>
                   {items.map((item) => {
@@ -487,6 +489,7 @@ export default function AssetPage() {
               <button className={button} disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</button>
             </nav>}
           </section>}
+        {articleQuery && <AssetArticleMatches key={articleQuery} keyword={articleQuery} />}
       </section>
       {assetId && (detail?.id === assetId ? <AssetInspector key={assetId} asset={detail} tree={folderIndex} returnTo={returnTo} onChange={reload} /> :
         <p role="status" className="text-sm text-slate-400">{detailError || '加载素材详情中...'}</p>)}

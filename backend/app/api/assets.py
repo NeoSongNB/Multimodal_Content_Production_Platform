@@ -7,7 +7,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import current_owner
-from app.assets.models import Asset, AssetFolder, AssetRelation, now
+from app.assets.models import Asset, AssetFolder, AssetRelation, AssetSearchRecord, now
 from app.assets.schemas import (
     AccessURL, AssetDetail, AssetList, AssetPatch, AssetView, BatchTags, Category,
     FolderInput, FolderView, RelationView, UploadCompleted, UploadInput, UploadPending,
@@ -15,6 +15,7 @@ from app.assets.schemas import (
 from app.assets.service import AssetService
 from app.assets.storage import get_storage, storage_call
 from app.config import settings
+from app.content.models import ContentArticle, ContentRun
 from app.db import get_db
 
 router = APIRouter(prefix="/api/v1", tags=["assets"])
@@ -70,10 +71,13 @@ async def list_assets(
 ):
     query = select(Asset).where(Asset.owner_id == assets.owner, Asset.status == "active")
     if keyword.strip():
-        query = query.where(or_(*(
-            column.icontains(keyword.strip(), autoescape=True)
-            for column in (Asset.title, Asset.filename, Asset.description, cast(Asset.tags, String))
-        )))
+        term = keyword.strip()
+        source_text = select(1).where(
+            AssetSearchRecord.asset_id == Asset.id, AssetSearchRecord.status == "indexed",
+            AssetSearchRecord.searchable_text.icontains(term, autoescape=True),
+        )
+        columns = (Asset.title, Asset.filename, Asset.description, cast(Asset.tags, String))
+        query = query.where(or_(source_text.exists(), *(column.icontains(term, autoescape=True) for column in columns)))
     if media_type:
         query = query.where(Asset.media_type == media_type)
     if category:
@@ -93,6 +97,31 @@ async def list_assets(
             source = source.where(AssetRelation.related_id == source_id)
         query = query.where(source.exists())
     return await page_of(assets, query, page, page_size)
+
+
+@router.get("/asset-articles")
+async def list_asset_articles(assets: Assets, keyword: Annotated[str, Query(min_length=1, max_length=100)]):
+    term = keyword.strip()
+    if not term:
+        return []
+    latest_version = select(func.max(ContentArticle.version)).where(
+        ContentArticle.workflow_id == ContentRun.id,
+    ).correlate(ContentRun).scalar_subquery()
+    title = func.coalesce(func.nullif(ContentRun.state["selected_topic"].as_string(), ""),
+                          ContentRun.request["topic_direction"].as_string(), "图文文章")
+    rows = (await assets.db.execute(select(ContentRun.id, title, ContentArticle.version, ContentArticle.body)
+        .join(ContentArticle, ContentArticle.workflow_id == ContentRun.id)
+        .where(ContentRun.owner_id == assets.owner, ContentArticle.version == latest_version,
+               or_(title.icontains(term, autoescape=True), ContentArticle.body.icontains(term, autoescape=True)))
+        .order_by(ContentRun.created_at.desc(), ContentRun.id.desc()).limit(12))).all()
+    results = []
+    for workflow_id, heading, version, body in rows:
+        position = body.casefold().find(term.casefold())
+        start = max(0, position - 30)
+        end = start + max(96, len(term) + 48)
+        excerpt = ("…" if start else "") + " ".join(body[start:end].split()) + ("…" if end < len(body) else "")
+        results.append({"workflow_id": workflow_id, "title": heading, "version": version, "excerpt": excerpt})
+    return results
 
 
 @router.get("/assets/trash", response_model=AssetList)

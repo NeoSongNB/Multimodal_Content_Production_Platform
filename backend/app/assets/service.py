@@ -17,7 +17,7 @@ from sqlalchemy.dialects.sqlite import insert as insert_sqlite
 from app.config import settings
 from app.db import async_session
 from app.models.database import AudioUpload, Clip, Task, User
-from .models import Asset, AssetFolder, AssetRelation, AssetUpload, now
+from .models import Asset, AssetFolder, AssetRelation, AssetSearchRecord, AssetUpload, now
 from .schemas import AssetDetail, AssetView, RelationView, UploadCompleted, UploadInput, UploadPending
 from .storage import MIME_EXTENSIONS, get_storage, storage_call
 
@@ -167,6 +167,7 @@ class AssetService:
             description=description, tags=tags or [], folder_id=folder_id, status="active", created_at=now(),
         )
         self.db.add(asset)
+        self.db.add(AssetSearchRecord(asset_id=asset.id))
         for kind, pk, action in sources:
             self.db.add(AssetRelation(
                 owner_id=self.owner, asset_id=asset.id, related_type=kind, related_id=pk, relation_type=action,

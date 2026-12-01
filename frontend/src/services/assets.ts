@@ -46,6 +46,22 @@ export async function listAssets(params: Record<string, string | number | boolea
   return (await api.get<AssetPage>(trash ? '/assets/trash' : '/assets', { params })).data;
 }
 
+export interface AssetArticleMatch {
+  workflow_id: string;
+  title: string;
+  version: number;
+  excerpt: string;
+}
+
+export async function matchAssetArticles(keyword: string, signal: AbortSignal) {
+  return (await api.get<AssetArticleMatch[]>('/asset-articles', { params: { keyword }, signal })).data;
+}
+
+export async function getMatchedArticle(article: AssetArticleMatch) {
+  return (await api.get<{ content: string }>('/content-workflows/' + article.workflow_id + '/article',
+    { params: { version: article.version } })).data.content;
+}
+
 export async function getClipAssets(taskId: string, signal?: AbortSignal) {
   return (await api.get<Record<string, string>>('/video-tasks/' + taskId + '/clip-assets', { signal })).data;
 }

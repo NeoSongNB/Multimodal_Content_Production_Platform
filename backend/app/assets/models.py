@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, JSON, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -63,6 +63,17 @@ class AssetRelation(Base):
     related_type: Mapped[str] = mapped_column(String(24))
     related_id: Mapped[UUID] = mapped_column()
     relation_type: Mapped[str] = mapped_column(String(24))
+
+
+class AssetSearchRecord(Base):
+    __tablename__ = "asset_search_records"
+    __table_args__ = (Index("ix_asset_search_pending", "status", "next_attempt_at", "asset_id"),)
+
+    asset_id: Mapped[UUID] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(12), default="pending")
+    searchable_text: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
 class AssetUpload(Base):
