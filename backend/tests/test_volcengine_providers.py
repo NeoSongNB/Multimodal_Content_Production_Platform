@@ -90,6 +90,7 @@ async def test_ark_request_contracts_work_without_network():
 async def test_doubao_audio_sends_bytes_and_resolves_timestamps(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "model_provider", "ark")
     monkeypatch.setattr(settings, "asr_provider", None)
+    monkeypatch.setattr(settings, "volc_asr_mode", "flash")
     audio = tmp_path / "sample.mp3"
     audio.write_bytes(b"test audio bytes")
     assert isinstance(transcriber.get_transcriber(), transcriber.DoubaoASRTranscriber)

@@ -213,14 +213,20 @@ class LocalStorage:
             self.path(key).unlink(missing_ok=True)
 
 
+def get_tos_storage() -> TosStorage:
+    if not all(
+        (settings.tos_access_key, settings.tos_secret_key, settings.tos_endpoint, settings.tos_region, settings.tos_bucket)
+    ):
+        raise HTTPException(503, "素材存储尚未配置")
+    return TosStorage()
+
+
 @lru_cache
 def get_storage():
     if settings.asset_storage == "local":
         if not settings.auth_secret:
             raise HTTPException(503, "请先配置 AUTH_SECRET")
         return LocalStorage(Path(settings.storage_dir) / "assets", settings.auth_secret)
-    if settings.asset_storage == "tos" and all(
-        (settings.tos_access_key, settings.tos_secret_key, settings.tos_endpoint, settings.tos_region, settings.tos_bucket)
-    ):
-        return TosStorage()
+    if settings.asset_storage == "tos":
+        return get_tos_storage()
     raise HTTPException(503, "素材存储尚未配置")

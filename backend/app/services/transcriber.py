@@ -8,10 +8,13 @@ import subprocess
 from abc import ABC, abstractmethod
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
+from fastapi import HTTPException
 
+from app.assets.storage import get_tos_storage, storage_call
 from app.config import settings
 from app.services.ffmpeg_tools import require_command
 
@@ -210,6 +213,24 @@ class GroqASRTranscriber(BaseTranscriber):
         return all_segments
 
 
+class TranscriptionError(RuntimeError):
+    """A safe, user-facing transcription failure."""
+
+
+def _doubao_segments(response: httpx.Response) -> list[dict]:
+    segments = []
+    result = response.json().get("result") or {}
+    for utterance in result.get("utterances") or []:
+        text = utterance["text"].strip()
+        if text:
+            segments.append({
+                "start": utterance["start_time"] / 1000,
+                "end": utterance["end_time"] / 1000,
+                "text": text,
+            })
+    return segments
+
+
 class DoubaoASRTranscriber(BaseTranscriber):
     TRANSCRIPTION_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
     RESOURCE_ID = "volc.bigasr.auc_turbo"
@@ -242,16 +263,7 @@ class DoubaoASRTranscriber(BaseTranscriber):
         if not response.is_success or status != "20000000":
             code = status if status.isascii() and status.isdigit() and len(status) == 8 else "unknown"
             raise RuntimeError(f"豆包语音识别失败（HTTP {response.status_code}，服务码 {code}）")
-        segments = []
-        for utterance in response.json().get("result", {}).get("utterances", []):
-            text = utterance["text"].strip()
-            if text:
-                segments.append({
-                    "start": utterance["start_time"] / 1000,
-                    "end": utterance["end_time"] / 1000,
-                    "text": text,
-                })
-        return segments
+        return _doubao_segments(response)
 
     async def transcribe(self, audio_path: str, audio_duration: float | None = None) -> list[dict]:
         key = settings.volc_asr_api_key.strip()
@@ -270,7 +282,103 @@ class DoubaoASRTranscriber(BaseTranscriber):
         return sorted(segments, key=lambda item: item["start"])
 
 
+class DoubaoStandardTranscriber(BaseTranscriber):
+    BASE_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel"
+    RESOURCE_ID = "volc.seedasr.auc"
+    QUERY_TIMEOUT_SECONDS = 900
+    QUERY_INTERVAL_SECONDS = 10
+    AUDIO_TYPES = {"mp3": "audio/mpeg", "wav": "audio/wav", "ogg": "audio/ogg"}
+
+    @staticmethod
+    def _check_response(response: httpx.Response, phase: str, accepted: set[str]) -> str:
+        code = response.headers.get("X-Api-Status-Code", "")
+        if response.is_success and code in accepted:
+            return code
+        code = code if code.isascii() and code.isdigit() and len(code) == 8 else "unknown"
+        raise TranscriptionError(f"豆包标准版{phase}失败（HTTP {response.status_code}，服务码 {code}）")
+
+    async def _recognize(self, client, key: str, url: str, audio_format: str) -> list[dict]:
+        headers = {
+            "X-Api-Key": key, "X-Api-Resource-Id": self.RESOURCE_ID,
+            "X-Api-Request-Id": str(uuid4()),
+        }
+        response = await client.post(
+            f"{self.BASE_URL}/submit",
+            headers={**headers, "X-Api-Sequence": "-1"},
+            json={
+                "user": {"uid": "project-a"},
+                "audio": {"url": url, "format": audio_format},
+                "request": {"model_name": "bigmodel", "show_utterances": True},
+            },
+        )
+        self._check_response(response, "提交", {"20000000"})
+        headers["X-Api-Request-Id"] = response.headers.get("X-Api-Request-Id") or headers["X-Api-Request-Id"]
+        try:
+            async with asyncio.timeout(self.QUERY_TIMEOUT_SECONDS):
+                while True:
+                    await asyncio.sleep(self.QUERY_INTERVAL_SECONDS)
+                    response = await client.post(f"{self.BASE_URL}/query", headers=headers, json={})
+                    code = self._check_response(response, "查询", {"20000000", "20000001", "20000002", "20000003"})
+                    if code == "20000000":
+                        return _doubao_segments(response)
+                    if code == "20000003":
+                        return []
+        except TimeoutError:
+            raise TranscriptionError("豆包标准版查询超时，请检查任务后手动重试") from None
+
+    async def _transcribe_chunk(self, client, storage, audio: Path, key: str) -> list[dict]:
+        audio_format = audio.suffix.lower().lstrip(".")
+        if audio_format not in self.AUDIO_TYPES:
+            raise TranscriptionError("豆包标准版仅支持 MP3、WAV 和 OGG 音频")
+        if not 0 < audio.stat().st_size <= 512 * 1024 * 1024:
+            raise TranscriptionError("豆包标准版单段音频必须非空且不超过 512 MB")
+
+        object_key = f"asr-staging/{uuid4().hex}.{audio_format}"
+        upload = asyncio.create_task(storage_call(storage.put, object_key, audio, self.AUDIO_TYPES[audio_format]))
+        try:
+            await asyncio.shield(upload)
+            url = await storage_call(storage.sign_get, object_key, self.QUERY_TIMEOUT_SECONDS + 120)
+            endpoint = urlsplit(url)
+            if endpoint.scheme != "https" or not endpoint.hostname:
+                raise TranscriptionError("豆包标准版需要公网 HTTPS TOS 地址")
+            return await self._recognize(client, key, url, audio_format)
+        except asyncio.CancelledError:
+            await asyncio.gather(upload, return_exceptions=True)
+            raise
+        except HTTPException:
+            raise TranscriptionError("豆包标准版临时音频存储不可用，请检查 TOS 配置") from None
+        except httpx.RequestError:
+            raise TranscriptionError("豆包标准版请求失败，请检查网络和服务状态") from None
+        finally:
+            try:
+                await storage_call(storage.delete, object_key)
+            except HTTPException:
+                logger.warning("TOS ASR staging cleanup failed for %s", object_key)
+
+    async def transcribe(self, audio_path: str, audio_duration: float | None = None) -> list[dict]:
+        key = settings.volc_asr_api_key.strip()
+        if not key:
+            raise TranscriptionError("请配置豆包语音 VOLC_ASR_API_KEY")
+        try:
+            storage = get_tos_storage()
+        except HTTPException:
+            raise TranscriptionError("豆包标准版需要在 .env 配置私有 TOS 的 TOS_* 参数") from None
+        chunk_seconds = min(299, max(1, settings.volc_asr_chunk_minutes)) * 60
+        segments = []
+        with TemporaryDirectory(prefix="slice-asr-") as chunk_dir:
+            chunks = await asyncio.to_thread(_split_audio, audio_path, chunk_seconds, audio_duration, chunk_dir)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
+                for filename, offset in chunks:
+                    for entry in await self._transcribe_chunk(client, storage, Path(filename), key):
+                        segments.append({
+                            **entry, "start": entry["start"] + offset, "end": entry["end"] + offset,
+                        })
+        return sorted(segments, key=lambda item: item["start"])
+
+
 def get_transcriber() -> BaseTranscriber:
+    if settings.uses_standard_asr:
+        return DoubaoStandardTranscriber()
     if settings.speech_provider == "volcengine":
         return DoubaoASRTranscriber()
     return GroqASRTranscriber()

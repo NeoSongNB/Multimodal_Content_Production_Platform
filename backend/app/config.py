@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     # Video transcription follows the model provider unless explicitly overridden.
     asr_provider: Literal["groq", "volcengine"] | None = None
     volc_asr_api_key: str = ""
+    volc_asr_mode: Literal["flash", "standard"] = "flash"
     volc_asr_chunk_minutes: int = 25
 
     # Groq ASR
@@ -99,6 +100,10 @@ class Settings(BaseSettings):
     @property
     def speech_provider(self):
         return self.asr_provider or ("volcengine" if self.model_provider == "ark" else "groq")
+
+    @property
+    def uses_standard_asr(self) -> bool:
+        return self.speech_provider == "volcengine" and self.volc_asr_mode == "standard"
 
     @property
     def active_text_provider(self):

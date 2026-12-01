@@ -6,11 +6,12 @@ from uuid import UUID
 
 from sqlalchemy import delete, select
 
+from app.config import settings
 from app.db import async_session
 from app.models.database import AudioUpload, Clip, Task, TaskStatus
 from app.services.analyzer import ClipAnalyzer
 from app.services.task_progress import update_task_progress
-from app.services.transcriber import get_transcriber
+from app.services.transcriber import TranscriptionError, get_transcriber
 
 logger = logging.getLogger(__name__)
 
@@ -25,36 +26,38 @@ async def run_video_pipeline(task_id: str):
 
         failure = "语音转录失败，请检查音频与 ASR 配置"
         try:
-            upload = await db.get(AudioUpload, task.audio_upload_id) if task.audio_upload_id else None
-            if upload is None or not Path(upload.storage_path).is_file():
-                failure = "音频文件不可用，请重新上传"
-                raise ValueError(failure)
-            audio_path = upload.storage_path
-            await update_task_progress(db, task, 15, "正在转录音频", TaskStatus.transcribing.value)
-            transcript = await get_transcriber().transcribe(audio_path, audio_duration=task.video_duration)
+            transcript = task.transcript_json if settings.uses_standard_asr else None
             if not transcript:
-                failure = "未识别到语音内容"
-                raise ValueError(failure)
+                upload = await db.get(AudioUpload, task.audio_upload_id) if task.audio_upload_id else None
+                if upload is None or not Path(upload.storage_path).is_file():
+                    failure = "音频文件不可用，请重新上传"
+                    raise ValueError(failure)
+                audio_path = upload.storage_path
+                await update_task_progress(db, task, 15, "正在转录音频", TaskStatus.transcribing.value)
+                transcript = await get_transcriber().transcribe(audio_path, audio_duration=task.video_duration)
+                if not transcript:
+                    failure = "未识别到语音内容"
+                    raise ValueError(failure)
 
-            start_offset = task.video_start_offset or 0.0
-            if start_offset > 1:
-                for segment in transcript:
-                    segment["start"] += start_offset
-                    segment["end"] += start_offset
-            transcript = [
-                segment for segment in transcript
-                if segment["end"] > segment["start"] and (
-                    task.video_duration is None or segment["start"] < task.video_duration + max(0, start_offset)
-                )
-            ]
-            if not transcript:
-                failure = "未识别到有效时间范围内的语音"
-                raise ValueError(failure)
-            if task.video_duration is not None:
-                for segment in transcript:
-                    segment["end"] = min(segment["end"], task.video_duration + max(0, start_offset))
+                start_offset = task.video_start_offset or 0.0
+                if start_offset > 1:
+                    for segment in transcript:
+                        segment["start"] += start_offset
+                        segment["end"] += start_offset
+                transcript = [
+                    segment for segment in transcript
+                    if segment["end"] > segment["start"] and (
+                        task.video_duration is None or segment["start"] < task.video_duration + max(0, start_offset)
+                    )
+                ]
+                if not transcript:
+                    failure = "未识别到有效时间范围内的语音"
+                    raise ValueError(failure)
+                if task.video_duration is not None:
+                    for segment in transcript:
+                        segment["end"] = min(segment["end"], task.video_duration + max(0, start_offset))
 
-            task.transcript_json = transcript
+                task.transcript_json = transcript
             await update_task_progress(db, task, 60, "正在分析精彩片段", TaskStatus.analyzing.value)
             failure = "片段分析失败，请检查模型配置或重试"
             plans = await ClipAnalyzer(scene_mode=task.scene_mode).analyze(transcript)
@@ -84,7 +87,9 @@ async def run_video_pipeline(task_id: str):
             await update_task_progress(
                 db, task, 100, f"已识别 {len(plans)} 个片段", TaskStatus.completed.value
             )
-        except Exception:
+        except Exception as error:
+            if isinstance(error, TranscriptionError):
+                failure = str(error)
             logger.exception("Video task failed for %s", task_id)
             await db.rollback()
             task = await db.scalar(visible_task.with_for_update().execution_options(populate_existing=True))

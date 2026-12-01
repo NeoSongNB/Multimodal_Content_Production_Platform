@@ -119,6 +119,8 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --port 8001
 ```
 
+豆包录音文件识别标准版 2.0 使用 `ASR_PROVIDER=volcengine`、`VOLC_ASR_MODE=standard` 和同一豆包语音项目的 `VOLC_ASR_API_KEY`。后端将待转写音频暂存到配置了 `TOS_*` 的私有桶，由标准版通过短时效的 HTTPS 签名 URL 读取。后端提交后按同一任务 ID 查询带时间戳的结果，并在结束时清理暂存对象。素材中心可以继续使用 `ASSET_STORAGE=local`。TOS Endpoint 需可由豆包语音访问，桶的服务凭据需允许读写和删除 `asr-staging/` 前缀。在该前缀设置一天的生命周期，以回收进程中断时的残留文件。进程重启后，有已保存转写的任务从片段分析继续，转写中断的任务需要手动确认后重试。已有极速版权限可使用 `VOLC_ASR_MODE=flash`。 [标准版接口](https://docs.volcengine.com/docs/doubao-voice/task-submission-http-1?lang=zh)
+
 使用真实图文模型时设置 `CONTENT_MOCK=false`。本地验证素材和图文时可选择 `ASSET_STORAGE=local`，也可用 `CONTENT_MOCK=true` 跑离线流程。部署时设 `ASSET_STORAGE=tos` 并填写 `TOS_*`，使用私有 Bucket。Bucket CORS 允许工作台来源的 PUT、GET、HEAD 和签名请求头（包括 `Content-Type`），同时验证 Range 和下载文件名。为 `staging/` 配置过期回收策略。`STORAGE_DIR` 需持久化，供配图归档重试读取暂存文件。
 
 要用本机 FreeLLMAPI 处理选题、写稿、片段推荐、标题和剪辑建议，在 `backend/.env` 设置 `TEXT_PROVIDER=freellmapi`、`FREELLMAPI_BASE_URL=http://127.0.0.1:31415/v1` 及 `FREELLMAPI_API_KEY`。密钥使用 FreeLLMAPI 的统一 API Key。`FREELLMAPI_MODEL` 默认是 `glm-4.7-flash`，也可填写本机网关模型目录中的其他 ID。配图与语音采用各自配置，完整流程仍可能消耗对应服务的额度。需要手动切回豆包文字模型时设置 `TEXT_PROVIDER=ark` 并使用已有方舟凭据。

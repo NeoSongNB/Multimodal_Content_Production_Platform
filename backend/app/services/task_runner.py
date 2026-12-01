@@ -129,7 +129,7 @@ async def _claim_next_pending_task(worker_id: int) -> str | None:
 
 
 async def _reset_interrupted_tasks() -> None:
-    """Return interrupted in-progress tasks to pending on process startup."""
+    """Recover interrupted tasks without automatically resubmitting standard ASR jobs."""
     in_progress_statuses = [
         TaskStatus.processing.value,
         TaskStatus.downloading.value,
@@ -144,10 +144,17 @@ async def _reset_interrupted_tasks() -> None:
         result = await db.execute(select(Task).where(Task.status.in_(in_progress_statuses), Task.deleted_at.is_(None), Task.owner_id.is_not(None)))
         tasks = result.scalars().all()
         for task in tasks:
-            task.status = TaskStatus.pending.value
-            task.progress = 0
-            task.progress_message = "等待处理..."
+            if settings.uses_standard_asr and not task.transcript_json and task.status in (
+                TaskStatus.transcribing.value, TaskStatus.analyzing.value, TaskStatus.saving_results.value,
+            ):
+                task.status = TaskStatus.failed.value
+                task.error_message = "任务因服务重启中断，请确认后手动重试"
+                task.progress_message = task.error_message
+            else:
+                task.status = TaskStatus.pending.value
+                task.progress = 0
+                task.progress_message = "等待处理..."
 
         if tasks:
             await db.commit()
-            logger.info("Reset %s interrupted task(s) to pending", len(tasks))
+            logger.info("Recorded recovery state for %s interrupted task(s)", len(tasks))
