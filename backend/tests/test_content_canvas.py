@@ -80,6 +80,43 @@ async def test_completed_canvas_forks_article_and_keeps_reused_and_new_image_pla
 
 
 @pytest.mark.asyncio
+async def test_failed_image_plan_opens_on_its_retryable_node_and_preserves_article(env, monkeypatch):
+    client, sessions, _ = env
+    owner, _ = await account(client, sessions, "canvas-image-retry")
+    url, original = await advance_to_article(client, owner, {"topic_direction": "配图失败"})
+    await approve(client, owner, url, original, defer=True)
+
+    async def fail_image(self, point):
+        raise RuntimeError("simulated image failure")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(runtime.MockContentProvider, "generate", fail_image)
+        plan = await post(client, owner, url + "/image-plans", "generate", {
+            "article_id": original["article_id"], "slots": [None],
+        })
+        assert plan.status_code == 202, plan.text
+        node_id = plan.json()["node_id"]
+        run_id = node_id.split(":")[1]
+        image_url = url.rsplit("/", 1)[0] + "/" + run_id
+        await wait_status(client, owner, image_url, "failed")
+
+    canvas = (await client.get(url + "/canvas", headers=owner)).json()
+    assert canvas["default_node"] == node_id
+    (plan_node,) = (node for node in canvas["nodes"] if node["run_id"] == run_id)
+    assert plan_node["id"] == node_id and plan_node["kind"] == "images" and plan_node["status"] == "failed"
+    assert plan_node["parent_id"] == "article:" + original["article_id"]
+
+    (failed,) = (await client.get(image_url + "/outputs", headers=owner)).json()["image_generation_items"]
+    assert failed["status"] == "failed"
+    retry = await post(client, owner, image_url + "/retry", "retry", {"image_item_ids": [failed["id"]]})
+    assert retry.status_code == 202, retry.text
+    await wait_status(client, owner, image_url, "completed")
+    (result,) = (await client.get(image_url + "/outputs", headers=owner)).json()["image_generation_items"]
+    assert result["id"] == failed["id"] and result["asset_id"]
+    assert (await client.get(url + "/article", headers=owner)).json() == original
+
+
+@pytest.mark.asyncio
 async def test_fork_picks_saved_topic_without_regeneration_and_hides_branches_from_list(env, monkeypatch):
     client, sessions, _ = env
     owner, _ = await account(client, sessions, "canvas-topics")

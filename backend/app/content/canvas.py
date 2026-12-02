@@ -96,15 +96,17 @@ async def read_canvas(db, root):
                               feedback=origin.get("feedback") if article.version == 1 else None))
             parent = node_id
 
+        is_image_stage = (kind == "images" or run.status in IMAGE_STAGES
+                          or state.get("failed_node") in {"extract_visuals", "generate_images"})
         if (run.status in WRITING_STAGES or
-                (run.status in {"failed", "cancelled"} and not articles[run.id]
+                (run.status in {"failed", "cancelled"} and not is_image_stage and not articles[run.id]
                  and (kind == "article" or state.get("selected_topic") or state.get("failed_node") == "write_article"))):
             node_id = f"working:{run.id}"
             nodes.append(dict(id=node_id, kind="article", run_id=run.id, parent_id=parent,
                               status=run.status, active=True, title="文章生成", subtitle=state.get("error")))
             parent = node_id
 
-        if kind == "images" or run.id in images or run.status in IMAGE_STAGES or state.get("failed_node") == "extract_visuals":
+        if is_image_stage or run.id in images:
             source = images.get(run.id) or origin.get("article_id")
             if not source:
                 source = next((row.id for row in articles[run.id] if row.version == state.get("approved_article_version")), None)
