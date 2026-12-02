@@ -4,11 +4,11 @@ import { extractVisualInputs, type FrameLimits } from './videoInputExtractor';
 
 export async function prepareVideoTask(
   file: File, mode: Exclude<AnalysisMode, 'audio_only'>, range: { startMs: number; endMs?: number },
-  signal: AbortSignal, progress: (phase: 'extracting' | 'uploading', value: number, message: string) => void,
+  signal: AbortSignal, progress: (phase: 'extracting' | 'uploading', value: number | undefined, message: string) => void,
 ): Promise<TaskCreate> {
   const { data: limits } = await api.get<FrameLimits>('/uploads/video-inputs/limits', { signal });
   const media = await extractVisualInputs(file, mode, limits, range, signal,
-    (value, message) => progress('extracting', value, message));
+    (_value, message) => progress('extracting', undefined, message));
   progress('uploading', 0, '正在开启私有分析输入会话');
   const base = '/uploads/video-inputs';
   const { data: session } = await api.post<{input_id: string}>(base, {
@@ -16,8 +16,12 @@ export async function prepareVideoTask(
     range_start_ms: media.startMs, range_duration_ms: media.endMs - media.startMs, expected_frames: media.frames.length,
   }, { signal });
   const url = base + '/' + session.input_id;
+  const audioBytes = media.audio?.blob.size ?? 0;
+  const totalBytes = audioBytes + media.frames.reduce((total, frame) => total + frame.blob.size, 0);
+  const percent = (sentBytes: number) => totalBytes ? Math.floor(100 * sentBytes / totalBytes) : undefined;
   const audio = media.audio ? await uploadAudio(media.audio.blob, media.audio.filename,
-    value => progress('uploading', Math.round(value * 0.25), '正在上传 MP3 音频'), signal) : undefined;
+    value => progress('uploading', percent(audioBytes * value / 100), '正在上传 MP3 音频'), signal) : undefined;
+  let acknowledgedBytes = audioBytes;
   const retryBatch = async (path: string, payload: FormData | object) => {
     try {
       return await api.post(path, payload, { signal, timeout: 45000 });
@@ -37,8 +41,10 @@ export async function prepareVideoTask(
       return frame;
     })));
     await retryBatch(url + '/frames', body);
-    progress('uploading', 25 + Math.round(70 * (index + batch.length) / media.frames.length), '正在上传关键帧');
+    acknowledgedBytes += batch.reduce((total, frame) => total + frame.blob.size, 0);
+    progress('uploading', percent(acknowledgedBytes), '已上传关键帧 ' + (index + batch.length) + ' / ' + media.frames.length);
   }
+  progress('uploading', percent(acknowledgedBytes), '正在确认分析输入');
   await retryBatch(url + '/complete', {
     frame_keys: media.frames.map(frame => frame.frame_key), audio_upload_id: audio?.upload_id,
     audio_state: media.audioState, candidate_frames: media.candidates, coverage_limited: media.limited,

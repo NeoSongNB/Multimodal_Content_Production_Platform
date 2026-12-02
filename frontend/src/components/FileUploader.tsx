@@ -9,7 +9,7 @@ import StudioIcon from './StudioIcon';
 interface FileUploaderProps {
   disabled: boolean;
   onUploadStart: () => void;
-  onProgress: (step: 'extracting' | 'uploading', progress: number, message: string) => void;
+  onProgress: (step: 'extracting' | 'uploading', progress: number | undefined, message: string) => void;
   onUploadSuccess: (payload: TaskCreate) => void;
   onUploadError: (message: string) => void;
   onUploadCancelled: (message: string) => void;
@@ -73,7 +73,7 @@ export default function FileUploader({ disabled, onUploadStart, onProgress, onUp
         return;
       }
       const audio = await extractAudio(file, progress => {
-        if (!controller.signal.aborted) onProgress('extracting', Math.round(progress.ratio * 100), progress.message);
+        if (!controller.signal.aborted) onProgress('extracting', undefined, progress.message);
       }, controller.signal);
       if (!audio.videoDuration) throw new Error('无法识别视频时长，请检查原视频文件。');
       onProgress('uploading', 0, '正在上传 MP3 音频');
@@ -98,7 +98,9 @@ export default function FileUploader({ disabled, onUploadStart, onProgress, onUp
     <div className="form-stack">
       <div className={'upload-zone' + (dragging ? ' is-dragging' : '')} onDragOver={event => {
         event.preventDefault(); if (!disabled) setDragging(true);
-      }} onDragLeave={() => setDragging(false)} onDrop={drop}>
+      }} onDragLeave={event => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+      }} onDrop={drop}>
         <StudioIcon name="upload" />
         <strong>{file?.name ?? '将本地视频拖到这里'}</strong>
         <p>{file ? formatFileSize(file.size) : '支持 MP4、MOV、MKV 等常见视频格式'}</p>
@@ -116,7 +118,7 @@ export default function FileUploader({ disabled, onUploadStart, onProgress, onUp
       </label>
       {mode !== 'audio_only' && <>
         <p className="muted">关键帧会交给视觉模型分析，供应商可能按图片和 Token 计费。</p>
-        <div className="form-grid">
+        <div className="form-grid panel-enter">
           <label>开始秒数 <input type="number" min="0" step="0.001" placeholder="0" value={start} disabled={disabled}
             onChange={event => setStart(event.target.value)} /></label>
           <label>结束秒数 <input type="number" min="0" step="0.001" placeholder="视频结尾" value={end} disabled={disabled}

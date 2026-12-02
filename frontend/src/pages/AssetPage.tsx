@@ -1,5 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ErrorState, LoadingSkeleton } from '../components/AsyncState';
+import ConfirmDialog from '../components/ConfirmDialog';
+import StudioDialog from '../components/StudioDialog';
+import { useUnsavedChanges } from '../utils/useUnsavedChanges';
 import StudioIcon from '../components/StudioIcon';
 import AssetArticleMatches from '../components/AssetArticleMatches';
 import api from '../services/api';
@@ -33,6 +37,13 @@ function assetLocation(folderId: string | null, assetId?: string) {
   return folderId ? path + '?' + new URLSearchParams({ folder: folderId }) : path;
 }
 
+function assetFilterLocation(folderId: string | null, assetId: string | undefined, params: URLSearchParams) {
+  const query = new URLSearchParams(params);
+  if (folderId) query.set('folder', folderId);
+  else query.delete('folder');
+  return (assetId ? '/assets/' + assetId : '/assets') + (query.size ? '?' + query : '');
+}
+
 function AssetThumbnail({ asset }: { asset: Asset }) {
   const container = useRef<HTMLSpanElement>(null);
   const [preview, setPreview] = useState<{ url: string } | 'unavailable'>();
@@ -62,28 +73,33 @@ function AssetThumbnail({ asset }: { asset: Asset }) {
     return () => { observer.disconnect(); controller.abort(); };
   }, [asset.id]);
 
-  return <span ref={container} className="relative grid aspect-[4/3] place-items-center overflow-hidden bg-slate-100 text-slate-600">
+  return <span ref={container} className={'relative grid aspect-[4/3] place-items-center overflow-hidden bg-slate-100 text-slate-600' + (!preview ? ' asset-preview-pending' : '')}>
     {preview === 'unavailable' ? <span className="grid justify-items-center gap-1 px-2 text-center text-xs">
       <StudioIcon name={video ? 'video' : 'assets'} />暂无法预览
     </span> : !preview ? <StudioIcon name={video ? 'video' : 'assets'} /> : video ? <>
       <video src={preview.url + '#t=0.01'} preload="metadata" muted playsInline crossOrigin="anonymous"
-        aria-hidden="true" tabIndex={-1} className="absolute inset-0 h-full w-full object-contain"
+        aria-hidden="true" tabIndex={-1} className="asset-preview-media absolute inset-0 h-full w-full object-contain"
         onError={() => setPreview('unavailable')} />
       <span className="pointer-events-none absolute grid h-9 w-9 place-items-center rounded-full bg-slate-950/75 text-white"
         aria-hidden="true"><StudioIcon name="play" /></span>
     </> : <img src={preview.url} alt="" loading="lazy" decoding="async" crossOrigin="anonymous"
-        className="absolute inset-0 h-full w-full bg-slate-100 object-contain"
+        className="asset-preview-media absolute inset-0 h-full w-full bg-slate-100 object-contain"
         onError={() => setPreview('unavailable')} />}
   </span>;
 }
 
-function AssetInspector({ asset, tree, returnTo, onChange }: {
-  asset: AssetDetail; tree: Map<string, AssetFolder>; returnTo: string; onChange: () => void;
+function AssetInspector({ asset, tree, returnTo, onChange, onRemoved }: {
+  asset: AssetDetail; tree: Map<string, AssetFolder>; returnTo: string;
+  onChange: () => void; onRemoved: () => void;
 }) {
   const [preview, setPreview] = useState<{ url: string } | { error: string }>();
   const [previewAttempt, setPreviewAttempt] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [confirm, setConfirm] = useState<'trash' | 'close'>();
+  useUnsavedChanges(dirty);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -106,10 +122,12 @@ function AssetInspector({ asset, tree, returnTo, onChange }: {
   }
 
   async function action(work: () => Promise<unknown>) {
+    if (busy) return;
     setError('');
+    setNotice('');
     setBusy(true);
-    try { await work(); }
-    catch (e) { setError(assetError(e)); }
+    try { await work(); return true; }
+    catch (e) { setError(assetError(e)); return false; }
     finally { setBusy(false); }
   }
 
@@ -122,6 +140,8 @@ function AssetInspector({ asset, tree, returnTo, onChange }: {
         tags: String(data.get('tags')).split(/[，,]/).map((tag) => tag.trim()).filter(Boolean),
         folder_id: data.get('folder') || null,
       });
+      setDirty(false);
+      setNotice('素材信息已保存。');
       onChange();
     });
   }
@@ -129,13 +149,16 @@ function AssetInspector({ asset, tree, returnTo, onChange }: {
   const task = asset.relations.find((relation) => relation.related_type === 'video_task');
   const clip = asset.relations.find((relation) => relation.related_type === 'clip');
   const workflow = asset.relations.find((relation) => relation.related_type === 'content_workflow');
-  return <aside className="surface space-y-4 p-5">
+  return <aside className="surface asset-inspector panel-enter space-y-4 p-5" aria-label="素材详情">
     <div className="flex items-start justify-between gap-4">
       <div className="min-w-0">
         <h2 className="break-words text-lg font-semibold">{asset.title || asset.filename}</h2>
-        <p className="break-all text-sm text-slate-400">{asset.filename}</p>
+        <p className="break-all text-sm text-slate-600">{asset.filename}</p>
       </div>
-      <Link to={returnTo} className="shrink-0 text-sm text-violet-700">关闭</Link>
+      <button type="button" className="btn-quiet shrink-0" onClick={() => {
+        if (dirty) setConfirm('close');
+        else navigate(returnTo);
+      }}>关闭</button>
     </div>
     <div className="aspect-video overflow-hidden rounded-lg bg-slate-100">
       {!preview ? <p className="grid h-full place-items-center text-slate-600" role="status">正在加载预览…</p>
@@ -144,8 +167,8 @@ function AssetInspector({ asset, tree, returnTo, onChange }: {
           <button type="button" className={button} onClick={retryPreview}>重试预览</button>
         </div>
           : asset.media_type === 'video' ?
-            <video className="h-full w-full" controls preload="metadata" crossOrigin="anonymous" src={preview.url} onError={previewFailed} />
-            : <img className="h-full w-full object-contain" crossOrigin="anonymous" src={preview.url} alt={asset.title || asset.filename} onError={previewFailed} />}
+            <video className="asset-preview-media h-full w-full" controls preload="metadata" crossOrigin="anonymous" src={preview.url} onError={previewFailed} />
+            : <img className="asset-preview-media h-full w-full object-contain" crossOrigin="anonymous" src={preview.url} alt={asset.title || asset.filename} onError={previewFailed} />}
     </div>
     <div className="flex flex-wrap gap-2">
       <button className={button} disabled={busy} onClick={() => void action(async () => {
@@ -153,12 +176,13 @@ function AssetInspector({ asset, tree, returnTo, onChange }: {
         link.href = await getAssetUrl(asset.id, true);
         link.referrerPolicy = 'no-referrer';
         link.click();
+        setNotice('已发起下载。');
       })}>下载文件</button>
     </div>
     {task && <Link className="block text-sm text-violet-700" to={'/tasks/' + task.related_id + (clip ? '#clip-' + clip.related_id : '')}>查看来源视频任务和片段</Link>}
     {workflow && <Link className="block text-sm text-violet-700" to={'/content/' + workflow.related_id}>查看来源文章及配图</Link>}
     <Link className="btn-secondary" to={'/content/new?asset=' + asset.id}>用作图文参考</Link>
-    <form className="grid gap-3" onSubmit={save}>
+    <form className="grid gap-3" onSubmit={save} onChange={() => { setDirty(true); setNotice(''); }}>
       <label className="grid gap-1 text-sm">标题<input className={input} name="title" defaultValue={asset.title} maxLength={200} /></label>
       <label className="grid gap-1 text-sm">描述<textarea className={input} name="description" defaultValue={asset.description} maxLength={2000} rows={2} /></label>
       <label className="grid gap-1 text-sm">标签<input className={input} name="tags" defaultValue={asset.tags.join('，')} placeholder="用逗号分隔" /></label>
@@ -169,37 +193,50 @@ function AssetInspector({ asset, tree, returnTo, onChange }: {
         </option>)}
       </select></label>
       <div className="flex flex-wrap gap-2">
-        <button className={primary} disabled={busy}>保存修改</button>
-        <button type="button" className={button} disabled={busy} onClick={() => {
-          if (window.confirm('将这份素材移入回收站？')) void action(async () => {
-            await api.delete('/assets/' + asset.id);
-            navigate(returnTo);
-            onChange();
-          });
-        }}>移入回收站</button>
+        <button className={primary} disabled={busy}>{busy ? '正在处理…' : '保存修改'}</button>
+        <button type="button" className={button} disabled={busy} onClick={() => { setError(''); setConfirm('trash'); }}>移入回收站</button>
       </div>
     </form>
-    {error && <p role="alert" className="form-error">{error}</p>}
+    {error && !confirm && <p role="alert" className="form-error">{error}</p>}
+    <div role="status">{notice && <p className="inline-feedback">{notice}</p>}</div>
+    <ConfirmDialog open={!!confirm} title={confirm === 'close' ? '放弃未保存的修改？' : '将这份素材移入回收站？'}
+      confirmLabel={confirm === 'close' ? '放弃修改' : '移入回收站'} pending={busy} error={error}
+      onClose={() => { setError(''); setConfirm(undefined); }} onConfirm={() => {
+        if (confirm === 'close') { navigate(returnTo); return; }
+        void action(async () => {
+          await api.delete('/assets/' + asset.id);
+          navigate(returnTo);
+          onRemoved();
+        });
+      }} />
   </aside>;
 }
 
 export default function AssetPage() {
   const { assetId } = useParams();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const folder = searchParams.get('folder') || null;
   const [listing, setListing] = useState<{
-    key: string; scope: string; data?: Awaited<ReturnType<typeof listAssets>>; error?: string;
+    key: string; scope: string; page: number; data?: Awaited<ReturnType<typeof listAssets>>; error?: string;
   }>();
   const [tree, setTree] = useState<AssetFolder[]>();
   const [folderError, setFolderError] = useState('');
   const [detail, setDetail] = useState<AssetDetail | null>(null);
-  const [detailError, setDetailError] = useState('');
-  const [keyword, setKeyword] = useState('');
-  const [media, setMedia] = useState('');
-  const [tag, setTag] = useState('');
-  const [category, setCategory] = useState('');
+  const [detailRefresh, setDetailRefresh] = useState(0);
+  const [detailError, setDetailError] = useState<{ id: string; message: string }>();
+  const keyword = searchParams.get('q') ?? '';
+  const media = searchParams.get('type') ?? '';
+  const tag = searchParams.get('tag') ?? '';
+  const category = searchParams.get('category') ?? '';
   const [pageState, setPageState] = useState<{ scope: string; page: number }>();
-  const [view, setView] = useState<AssetView>('names');
+  const [view, setView] = useState<AssetView>(() => sessionStorage.getItem('studio-asset-view') === 'previews' ? 'previews' : 'names');
+  const [folderDelete, setFolderDelete] = useState(false);
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogError, setDialogError] = useState('');
+  const [textDialog, setTextDialog] = useState<{ title: string; label: string; save: (value: string) => Promise<unknown> }>();
+  const [textValue, setTextValue] = useState('');
+  const textDialogId = useId();
+  const [notice, setNotice] = useState('');
   const [trash, setTrash] = useState(false);
   const [selection, setSelection] = useState<{ folder: string | null; ids: string[] }>();
   const [moveTarget, setMoveTarget] = useState<string>();
@@ -217,7 +254,10 @@ export default function AssetPage() {
   const setPage = (next: number) => setPageState({ scope, page: next });
   const listingKey = JSON.stringify([scope, page, refresh]);
   const currentListing = listing?.key === listingKey ? listing : undefined;
-  const items = currentListing?.data?.items ?? [];
+  const visibleListing = currentListing?.data ?? (
+    !currentListing && listing?.scope === scope && listing.page === page ? listing.data : undefined
+  );
+  const items = visibleListing?.items ?? [];
   const pagination = listing?.scope === scope ? listing.data : undefined;
   const pages = pagination ? Math.max(1, Math.ceil(pagination.total / pagination.page_size)) : 1;
   const selected = selection?.folder === folder ? selection.ids : [];
@@ -249,8 +289,8 @@ export default function AssetPage() {
         if (!active) return;
         const last = Math.max(1, Math.ceil(data.total / data.page_size));
         if (page > last) setPageState({ scope, page: last });
-        else setListing({ key: listingKey, scope, data });
-      }).catch((e) => { if (active) setListing({ key: listingKey, scope, error: assetError(e) }); });
+        else setListing({ key: listingKey, scope, page, data });
+      }).catch((e) => { if (active) setListing({ key: listingKey, scope, page, error: assetError(e) }); });
     }, 180);
     return () => { active = false; window.clearTimeout(timer); };
   }, [page, keyword, media, category, tag, folder, trash, filtering, scope, listingKey]);
@@ -259,13 +299,13 @@ export default function AssetPage() {
     let active = true;
     if (assetId) {
       getAsset(assetId).then((value) => {
-        if (active) { setDetail(value); setDetailError(''); }
+        if (active) { setDetail(value); setDetailError(undefined); }
       }).catch((e) => {
-        if (active) { setDetail(null); setDetailError(assetError(e)); }
+        if (active) { setDetail(null); setDetailError({ id: assetId, message: assetError(e) }); }
       });
     }
     return () => { active = false; };
-  }, [assetId, refresh]);
+  }, [assetId, detailRefresh]);
 
   async function action(work: () => Promise<unknown>) {
     setError('');
@@ -301,14 +341,43 @@ export default function AssetPage() {
   const articleQuery = !trash && !folder && !tag.trim() && !media && !category ? keyword.trim() : '';
   const thumbnails = !trash && view === 'previews';
   const heading = trash ? '回收站' : filtering ? '筛选结果' : folder ? '当前目录素材' : '未归档素材';
-  const returnTo = assetLocation(folder);
+  const returnTo = assetFilterLocation(folder, undefined, searchParams);
+
+  function updateFilter(key: string, value: string) {
+    const next = new URLSearchParams(searchParams);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    setPageState(undefined);
+    setSearchParams(next, { replace: true });
+  }
 
   function clearFilters() {
-    setKeyword('');
-    setMedia('');
-    setTag('');
-    setCategory('');
     setPageState(undefined);
+    setSearchParams(folder ? { folder } : {}, { replace: true });
+  }
+
+  function openTextDialog(title: string, label: string, initial: string, save: (value: string) => Promise<unknown>) {
+    setDialogError('');
+    setTextValue(initial);
+    setTextDialog({ title, label, save });
+  }
+
+  async function submitDialog(work: () => Promise<unknown>, message: string) {
+    if (dialogBusy) return;
+    setDialogBusy(true);
+    setDialogError('');
+    setNotice('');
+    try {
+      await work();
+      setTextDialog(undefined);
+      setFolderDelete(false);
+      setNotice(message);
+      reload();
+    } catch (error) {
+      setDialogError(assetError(error));
+    } finally {
+      setDialogBusy(false);
+    }
   }
 
   function closeMove() {
@@ -317,11 +386,12 @@ export default function AssetPage() {
   }
 
   function changeFolder() {
-    clearFilters();
+    setPageState(undefined);
     setSelection(undefined);
     setMoved(undefined);
     closeMove();
     setError('');
+    setNotice('');
   }
 
   async function submitMove(event: FormEvent<HTMLFormElement>) {
@@ -347,8 +417,8 @@ export default function AssetPage() {
   return <div className="space-y-5">
     <header className="page-heading">
       <div><h1 className="text-3xl font-bold">素材中心</h1><p className="muted">管理视频成品、文章配图和参考素材</p></div>
-      <label className={primary + (uploading ? ' opacity-50' : ' cursor-pointer')}>
-        上传素材<input type="file" className="sr-only" disabled={uploading} accept="video/mp4,image/png,image/jpeg,image/webp"
+      <label className={'upload-trigger ' + primary + (uploading ? ' opacity-50' : ' cursor-pointer')}>
+        {uploading ? '正在上传…' : '上传素材'}<input type="file" className="sr-only" disabled={uploading} accept="video/mp4,image/png,image/jpeg,image/webp"
           onChange={(event) => {
             const file = event.target.files?.[0];
             if (file) void upload({ file, filename: file.name, key: crypto.randomUUID(), folderId: trash ? undefined : folder ?? undefined });
@@ -356,7 +426,7 @@ export default function AssetPage() {
           }} />
       </label>
     </header>
-    <div className="flex flex-wrap items-center gap-2" aria-live="polite">
+    <div className="flex flex-wrap items-center gap-2">
       <button className={button + ' aria-pressed:bg-violet-100'} aria-pressed={!trash} onClick={() => {
         setTrash(false); setPageState(undefined); setSelected([]);
       }}>素材库</button>
@@ -367,7 +437,7 @@ export default function AssetPage() {
         setMoved(undefined);
         if (assetId) navigate(returnTo);
       }}>回收站</button>
-      {uploadStatus && <span className="text-sm text-slate-600">{uploadStatus}</span>}
+      {uploadStatus && <span className="text-sm text-slate-600" role="status">{uploadStatus}</span>}
       {job && !uploading && <button className={button} onClick={() => void upload(job)}>重试上传</button>}
       {job?.uploadId && !uploading && <button className={button} onClick={() => void action(async () => {
         await api.delete('/assets/uploads/' + job.uploadId);
@@ -376,6 +446,7 @@ export default function AssetPage() {
       })}>取消上传</button>}
     </div>
     {error && <p role="alert" className="form-error">{error}</p>}
+    {notice && <p role="status" className="inline-feedback">{notice}</p>}
     <div className={'grid gap-5 ' + (assetId ? 'lg:grid-cols-[1.4fr_1fr]' : '')}>
       <section className="asset-browser min-w-0 space-y-5" aria-label={trash ? '回收站素材' : '素材库浏览'}>
         {!trash && <>
@@ -397,25 +468,23 @@ export default function AssetPage() {
           </nav>
           <div className={'grid grid-cols-2 gap-2 ' + (assetId ? 'xl:grid-cols-[1.6fr_1fr_1fr_1fr]' : 'lg:grid-cols-[1.6fr_1fr_1fr_1fr]')}>
             <input className={input} aria-label={folder ? '搜索当前目录素材' : '搜索全部素材'}
-              placeholder={folder ? '搜索当前目录' : '搜索素材与文章'} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
-            <input className={input} aria-label="按标签筛选" placeholder="标签" value={tag} onChange={(e) => setTag(e.target.value)} />
-            <select aria-label="素材类型" className={input} value={media} onChange={(e) => setMedia(e.target.value)}>
+              placeholder={folder ? '搜索当前目录' : '搜索素材与文章'} value={keyword} onChange={(e) => updateFilter('q', e.target.value)} />
+            <input className={input} aria-label="按标签筛选" placeholder="标签" value={tag} onChange={(e) => updateFilter('tag', e.target.value)} />
+            <select aria-label="素材类型" className={input} value={media} onChange={(e) => updateFilter('type', e.target.value)}>
               <option value="">所有类型</option><option value="video">视频</option><option value="image">图片</option>
             </select>
-            <select aria-label="素材分类" className={input} value={category} onChange={(e) => setCategory(e.target.value)}>
+            <select aria-label="素材分类" className={input} value={category} onChange={(e) => updateFilter('category', e.target.value)}>
               <option value="">所有分类</option>{Object.entries(categoryName).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
           </div>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <button className={button} disabled={Boolean(folder && !currentFolder)} onClick={() => {
-                const name = window.prompt('文件夹名称');
-                if (name?.trim()) void action(() => api.post('/folders', { name, parent_id: folder }));
+                openTextDialog('新建文件夹', '文件夹名称', '', name => api.post('/folders', { name, parent_id: folder }));
               }}>新建文件夹</button>
               {currentFolder && <>
                 <button className={button} onClick={() => {
-                  const name = window.prompt('新名称', currentFolder.name);
-                  if (name?.trim()) void action(() => api.patch('/folders/' + folder, { name }));
+                  openTextDialog('重命名文件夹', '新名称', currentFolder.name, name => api.patch('/folders/' + folder, { name }));
                 }}>重命名文件夹</button>
                 <div className="min-w-0 max-w-full sm:max-w-64">
                   <select className={input} aria-label="移动当前文件夹" value="" onChange={(e) => {
@@ -430,19 +499,16 @@ export default function AssetPage() {
                   </select>
                 </div>
                 <button className={button} onClick={() => {
-                  if (window.confirm('删除这个空文件夹？')) void action(async () => {
-                    await api.delete('/folders/' + folder);
-                    changeFolder();
-                    navigate(assetLocation(currentFolder.parent_id));
-                  });
+                  setDialogError('');
+                  setFolderDelete(true);
                 }}>删除空文件夹</button>
               </>}
             </div>
             <fieldset className="inline-flex max-w-full gap-0.5 rounded-lg border border-slate-200 bg-white p-1">
               <legend className="sr-only">素材显示方式</legend>
               {(['names', 'previews'] as const).map((mode) => <label key={mode} className="min-w-0 cursor-pointer">
-                <input type="radio" name="asset-view" value={mode} className="peer sr-only" checked={view === mode} onChange={() => setView(mode)} />
-                <span className="flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm font-medium hover:bg-slate-100 peer-checked:bg-violet-100 peer-checked:text-violet-900 peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-violet-700 [&>svg]:h-4 [&>svg]:w-4">
+                <input type="radio" name="asset-view" value={mode} className="peer sr-only" checked={view === mode} onChange={() => { setView(mode); sessionStorage.setItem('studio-asset-view', mode); }} />
+                <span className="asset-view-option flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm font-medium hover:bg-slate-100 peer-checked:bg-violet-100 peer-checked:text-violet-900 peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-violet-700 [&>svg]:h-4 [&>svg]:w-4">
                   <StudioIcon name={mode === 'names' ? 'list' : 'grid'} />
                   {mode === 'names' ? '名称列表' : '缩略预览'}
                 </span>
@@ -457,7 +523,7 @@ export default function AssetPage() {
               <ul className="asset-folder-grid">
                 {children.map((child) => <li key={child.id} className="min-w-0">
                   <Link to={assetLocation(child.id)} onClick={changeFolder}
-                    className="surface flex h-full min-h-16 items-center gap-3 px-3.5 py-2.5 text-sm font-semibold hover:border-violet-300 hover:bg-violet-50">
+                    className="surface asset-folder-link flex h-full min-h-16 items-center gap-3 px-3.5 py-2.5 text-sm font-semibold hover:border-violet-300 hover:bg-violet-50">
                     <span className="grid h-9 w-9 shrink-0 place-items-center rounded-md bg-violet-100 text-violet-800">
                       <StudioIcon name="folder" />
                     </span>
@@ -478,15 +544,14 @@ export default function AssetPage() {
                 disabled={!tree || moveBusy || selected.length > 100}
                 onClick={() => moveTarget === undefined ? setMoveTarget('') : closeMove()}>移动所选素材</button>
               {(['添加', '移除'] as const).map((mode) => <button key={mode} className={button} disabled={moveBusy} onClick={() => {
-                const value = window.prompt(mode + '标签');
-                if (value?.trim()) void action(async () => {
+                openTextDialog('批量' + mode + '标签', '标签', '', async value => {
                   await api.post('/assets/batch-tags', { asset_ids: selected, [mode === '添加' ? 'add_tags' : 'remove_tags']: [value] });
                   setSelected([]);
                 });
               }}>批量{mode}标签</button>)}
               {selected.length > 100 && <p className="text-sm text-slate-600">每次最多移动 100 项，请减少勾选。</p>}
             </div>
-            {moveTarget !== undefined && <form onSubmit={submitMove} className="space-y-2 border-t border-slate-200 pt-3">
+            {moveTarget !== undefined && <form onSubmit={submitMove} className="panel-enter space-y-2 border-t border-slate-200 pt-3">
               <div className="flex flex-wrap items-end gap-2">
                 <label className="grid min-w-0 max-w-full flex-1 basis-56 gap-1.5 text-sm sm:max-w-sm">
                   目标文件夹
@@ -513,10 +578,9 @@ export default function AssetPage() {
               <h2 className="font-semibold">{heading}</h2>
               {!trash && filtering && <button type="button" className="btn-quiet" onClick={clearFilters}>清除筛选</button>}
             </div>
-            {!currentListing ? <p role="status" className="text-sm text-slate-600">正在加载素材…</p> :
-              currentListing.error ? <div className="flex flex-wrap items-center gap-2" role="alert">
-                <p className="form-error">{currentListing.error}</p><button className={button} onClick={retry}>重新加载</button>
-              </div> : items.length === 0 ?
+            {!currentListing && visibleListing && <p role="status" className="inline-feedback">正在更新素材…</p>}
+            {!currentListing && !visibleListing ? <div className="surface"><LoadingSkeleton variant="list" label="正在加载素材…" /></div> :
+              currentListing?.error ? <div className="surface"><ErrorState message={currentListing.error} onRetry={retry} /></div> : items.length === 0 ?
                 <p className="surface px-4 py-6 text-sm text-slate-600">
                   {trash ? '回收站为空。' : filtering ? '没有匹配的图片或视频。' : folder ? '这个文件夹暂无素材。' : '根目录暂无素材。'}
                 </p> :
@@ -526,11 +590,11 @@ export default function AssetPage() {
                     const selectionControl = !trash && <input type="checkbox" aria-label={'选择 ' + title}
                       checked={selected.includes(item.id)} disabled={moveBusy}
                       onChange={(e) => setSelected(e.target.checked ? [...selected, item.id] : selected.filter((id) => id !== item.id))} />;
-                    const location = assetLocation(folder, item.id);
+                    const location = assetFilterLocation(folder, item.id, searchParams);
                     const current = assetId === item.id ? 'page' : undefined;
                     const matchingFolder = filtering && !folder && !trash ? folderName(item.folder_id) : '';
                     if (thumbnails) return <li key={item.id}
-                      className="surface relative min-w-0 hover:border-violet-300 data-[selected=true]:border-violet-500"
+                      className="surface asset-item relative min-w-0 hover:border-violet-300 data-[selected=true]:border-violet-500"
                       data-selected={selected.includes(item.id)}>
                       <Link to={location} aria-current={current}
                         className="group block h-full overflow-hidden rounded-[inherit]">
@@ -542,7 +606,7 @@ export default function AssetPage() {
                       </Link>
                       <label className="absolute bottom-0 right-0 grid h-10 w-10 cursor-pointer place-items-center">{selectionControl}</label>
                     </li>;
-                    return <li key={item.id} className="flex items-center gap-3 px-4 py-3">
+                    return <li key={item.id} className="asset-item flex items-center gap-3 px-4 py-3" data-selected={selected.includes(item.id)}>
                       {selectionControl}
                       <div className="min-w-0 flex-1">
                         {trash ? <p>{title}</p> : <Link to={location} aria-current={current}
@@ -555,16 +619,42 @@ export default function AssetPage() {
                   })}
                 </ul>}
             {pages > 1 && <nav className="flex items-center gap-2" aria-label="素材分页">
-              <button className={button} disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
+              <button className={button} disabled={page <= 1 || !currentListing} onClick={() => setPage(page - 1)}>上一页</button>
               <span className="tabular text-sm text-slate-600">{page} / {pages}</span>
-              <button className={button} disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</button>
+              <button className={button} disabled={page >= pages || !currentListing} onClick={() => setPage(page + 1)}>下一页</button>
             </nav>}
           </section>}
         {articleQuery && <AssetArticleMatches key={articleQuery} keyword={articleQuery} />}
       </section>
       {assetId && (detail?.id === assetId ? <AssetInspector key={assetId + ':' + (detail.folder_id ?? '')}
-        asset={detail} tree={folderIndex} returnTo={returnTo} onChange={reload} /> :
-        <p role="status" className="text-sm text-slate-400">{detailError || '加载素材详情中...'}</p>)}
+        asset={detail} tree={folderIndex} returnTo={returnTo} onRemoved={reload}
+        onChange={() => { reload(); setDetailRefresh(value => value + 1); }} /> :
+        <aside className="surface">{detailError?.id === assetId ? <ErrorState message={detailError.message}
+          onRetry={() => { setDetailError(undefined); setDetailRefresh(value => value + 1); }} />
+          : <LoadingSkeleton label="加载素材详情中…" />}</aside>)}
     </div>
+    <ConfirmDialog open={folderDelete} title="删除这个空文件夹？" confirmLabel="删除文件夹"
+      pending={dialogBusy} error={dialogError} onClose={() => setFolderDelete(false)}
+      onConfirm={() => void submitDialog(async () => {
+        if (!currentFolder) return;
+        await api.delete('/folders/' + currentFolder.id);
+        changeFolder();
+        navigate(assetLocation(currentFolder.parent_id));
+      }, '文件夹已删除。')} />
+    <StudioDialog open={!!textDialog} labelledBy={textDialogId} locked={dialogBusy} onClose={() => setTextDialog(undefined)}>
+      <form className="dialog-panel form-stack" onSubmit={event => {
+        event.preventDefault();
+        if (textDialog && textValue.trim()) void submitDialog(() => textDialog.save(textValue.trim()), '操作已保存。');
+      }}>
+        <h2 id={textDialogId}>{textDialog?.title}</h2>
+        <label>{textDialog?.label}<input value={textValue} onChange={event => setTextValue(event.target.value)}
+          autoFocus required disabled={dialogBusy} /></label>
+        {dialogError && <p className="form-error" role="alert">{dialogError}</p>}
+        <div className="button-row">
+          <button className={button} type="button" disabled={dialogBusy} onClick={() => setTextDialog(undefined)}>取消</button>
+          <button className={primary} disabled={dialogBusy || !textValue.trim()}>{dialogBusy ? '正在保存…' : '保存'}</button>
+        </div>
+      </form>
+    </StudioDialog>
   </div>;
 }

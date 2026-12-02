@@ -1,4 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import StudioIcon from './StudioIcon';
+import { useUnsavedChanges } from '../utils/useUnsavedChanges';
 import type { TaskClip } from '../types/task';
 import { formatClipTime, getClipDisplayRange } from '../utils/clipTime';
 import { saveClip } from '../services/api';
@@ -27,10 +29,33 @@ export default function ClipCard({
 
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  useUnsavedChanges(editing && dirty);
+  const [copied, setCopied] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [preview, setPreview] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  async function copyRange() {
+    try {
+      await navigator.clipboard.writeText(copyableTimeRange);
+      clearTimeout(copyTimer.current);
+      setCopied(true);
+      setNotice('已复制片段时间。');
+      copyTimer.current = setTimeout(() => { setCopied(false); setNotice(''); }, 1800);
+    } catch {
+      clearTimeout(copyTimer.current);
+      setCopied(false);
+      setNotice('无法复制，请手动选中并复制时间。');
+    }
+  }
   const [editError, setEditError] = useState('');
 
   async function submitClip(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (saving) return;
     const fields = new FormData(event.currentTarget);
     setSaving(true);
     setEditError('');
@@ -41,6 +66,8 @@ export default function ClipCard({
       });
       onSaved?.(updated);
       setEditing(false);
+      setDirty(false);
+      setNotice('片段已保存。');
     } catch {
       setEditError('保存失败，请检查输入后重试');
     } finally {
@@ -55,16 +82,16 @@ export default function ClipCard({
   return (
     <div className="glass-card flex flex-col h-full overflow-hidden">
       <div className="px-4 py-2 border-b border-slate-200">
-        <button type="button" className="text-sm text-indigo-700" onClick={() => setEditing(!editing)} disabled={saving}>
+        <button type="button" className="text-sm text-indigo-700" aria-expanded={editing} onClick={() => { setDirty(false); setEditing(!editing); }} disabled={saving}>
           {editing ? '取消编辑' : '编辑片段'}
         </button>
         {!!clip.tags?.length && <p className="text-xs text-slate-700 mt-1">{clip.tags.join(' · ')}</p>}
         {editing && (
-          <form onSubmit={submitClip} className="flex flex-col gap-2 mt-2">
+          <form onSubmit={submitClip} onChange={() => setDirty(true)} className="panel-enter flex flex-col gap-2 mt-2">
             <label>标题<input name="title" defaultValue={clip.title} required maxLength={200} className="block w-full bg-slate-100 rounded px-2" /></label>
             <label>标签（逗号分隔）<input name="tags" defaultValue={clip.tags?.join(', ')} className="block w-full bg-slate-100 rounded px-2" /></label>
             {editError && <p role="alert">{editError}</p>}
-            <button className="btn-primary" disabled={saving}>保存片段</button>
+            <button className="btn-primary" disabled={saving}>{saving ? '正在保存…' : '保存片段'}</button>
           </form>
         )}
       </div>
@@ -78,22 +105,9 @@ export default function ClipCard({
             <span className="text-base font-mono text-slate-900 font-bold tracking-tight truncate">
               {formatClipTime(displayRange.startTime)} → {formatClipTime(displayRange.endTime)}
             </span>
-            <button
-              onClick={() => {
-                navigator.clipboard.writeText(copyableTimeRange);
-                const btn = document.getElementById(`time-top-btn-${clip.id}`);
-                if (btn) {
-                  btn.innerHTML = '<svg class="w-4 h-4 text-emerald-700" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>';
-                  setTimeout(() => {
-                    btn.innerHTML = '<svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>';
-                  }, 1500);
-                }
-              }}
-              id={`time-top-btn-${clip.id}`}
-              title="复制时间"
-              className="text-slate-600 hover:text-white p-1 hover:bg-slate-200 rounded transition-colors shrink-0"
-            >
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
+            <button type="button" aria-label="复制时间" title="复制时间" onClick={() => void copyRange()}
+              className="btn-quiet shrink-0">
+              <StudioIcon name={copied ? 'check' : 'copy'} />
             </button>
           </div>
         </div>
@@ -105,7 +119,7 @@ export default function ClipCard({
       <div className="p-5 flex-1 flex flex-col">
         {/* 标题 */}
         <div className="mb-4">
-          <h4 className="text-lg font-bold text-white leading-snug">{clip.title}</h4>
+          <h4 className="text-lg font-bold text-slate-900 leading-snug">{clip.title}</h4>
         </div>
 
         {/* 数据面板 */}
@@ -144,6 +158,15 @@ export default function ClipCard({
 
         {/* 操作区 */}
         <div className="space-y-2">
+          <p role="status" className="muted">{notice}</p>
+          {clip.download_url && <>
+            <button className="btn-secondary" type="button" aria-expanded={preview} onClick={() => setPreview(value => !value)}>
+              {preview ? '关闭片段预览' : '预览片段'}
+            </button>
+            {preview && <video className="panel-enter w-full bg-slate-100 rounded-md aspect-video"
+              controls preload="metadata" src={clip.download_url} aria-label={clip.title}
+              onError={() => setNotice('无法播放此片段，可尝试下载后查看。')} />}
+          </>}
           {clip.download_url ? (
             <a
               href={clip.download_url}
@@ -157,21 +180,9 @@ export default function ClipCard({
               下载切片
             </a>
           ) : (
-            <button
-              onClick={() => {
-                navigator.clipboard.writeText(copyableTimeRange);
-                const btn = document.getElementById(`bottom-copy-msg-${clip.id}`);
-                if (btn) {
-                  btn.innerText = '已复制！去剪映中裁切';
-                  setTimeout(() => { btn.innerText = '一键复制时间，去剪映中裁切'; }, 2000);
-                }
-              }}
-              className="w-full py-2.5 rounded-xl bg-white border border-slate-200 text-slate-700 text-sm font-medium text-center hover:border-slate-500 hover:bg-slate-100 transition-colors flex items-center justify-center gap-2"
-            >
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-              </svg>
-              <span id={`bottom-copy-msg-${clip.id}`}>一键复制时间，去剪映中裁切</span>
+            <button type="button" onClick={() => void copyRange()} className="btn-secondary w-full">
+              <StudioIcon name={copied ? 'check' : 'copy'} />
+              {copied ? '已复制时间' : '一键复制时间，去剪映中裁切'}
             </button>
           )}
         </div>

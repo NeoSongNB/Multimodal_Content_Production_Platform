@@ -148,7 +148,7 @@ export async function getTranscript(taskId: string, signal: AbortSignal) {
   return data.segments;
 }
 
-interface ProgressUpdate {
+export interface ProgressUpdate {
   status: string;
   progress: number;
   message: string;

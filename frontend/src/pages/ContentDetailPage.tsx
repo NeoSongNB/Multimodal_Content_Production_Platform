@@ -1,5 +1,8 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { ErrorState, LoadingSkeleton } from '../components/AsyncState';
+import ConfirmDialog from '../components/ConfirmDialog';
+import { useUnsavedChanges } from '../utils/useUnsavedChanges';
 import ContentCanvas from '../components/ContentCanvas';
 import ContentImagePlan from '../components/ContentImagePlan';
 import ContentStatus from '../components/ContentStatus';
@@ -97,9 +100,9 @@ export default function ContentDetailPage() {
 
   if (!canvas || !node) return <>
     <Link className="back-link" to="/content"><StudioIcon name="back" />工作流列表</Link>
-    <section className="surface empty-state" role="status">
-      <h1>{canvasError || '正在加载工作流…'}</h1>
-      {canvasError && <button className="btn-secondary" onClick={() => void refresh()}>重新加载</button>}
+    <section className="surface">
+      {canvasError ? <ErrorState message={canvasError} onRetry={() => void refresh()} />
+        : <LoadingSkeleton label="正在加载工作流…" />}
     </section>
   </>;
 
@@ -107,9 +110,7 @@ export default function ContentDetailPage() {
     <Link className="back-link" to="/content"><StudioIcon name="back" />工作流列表</Link>
     <header className="page-heading">
       <div><h1>{canvas.title}</h1><p>{canvas.selected_topic ? '已选主题 · ' + canvas.selected_topic : '图文生产工作台'}</p></div>
-      {node.status === 'approved' || node.status === 'saved'
-        ? <span className={'status-pill ' + (node.status === 'approved' ? 'green' : 'neutral')}>{node.status === 'approved' ? '已通过' : '已保存'}</span>
-        : <ContentStatus status={node.status} />}
+      <span role="status"><ContentStatus status={node.status} /></span>
     </header>
     <ContentCanvas nodes={canvas.nodes} selected={node.id} onSelect={item => select(item.id)} />
     {canvasError && <p className="form-error page-error" role="alert">{canvasError}</p>}
@@ -131,12 +132,17 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
   const { run_id: workflowId, kind, number } = node;
   const [planTarget, setPlanTarget] = useState<string>();
   const [comparison, setComparison] = useState<Article>();
+  const [comparing, setComparing] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [notice, setNotice] = useState('');
   const [snapshot, setSnapshot] = useState<ContentSnapshot>();
   const [error, setError] = useState('');
   const [selected, setSelected] = useState('');
   const [feedback, setFeedback] = useState('');
   const [rejecting, setRejecting] = useState(false);
   const [busy, setBusy] = useState('');
+  useUnsavedChanges(rejecting && !!feedback.trim());
   const [stream, setStream] = useState<{ version: number; text: string }>();
   const [history, setHistory] = useState<ContentHistory[]>();
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -146,6 +152,7 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
   const attempt = useRef<{ fingerprint: string; key: string } | undefined>(undefined);
   const historyNode = kind === 'images' && parent?.kind === 'article' ? parent : node;
   const historyRunId = historyNode.run_id;
+  const reviewFrame = useRef<number>(undefined);
 
   const refresh = useCallback(async (signal: AbortSignal) => {
     const next = await service.snapshot(workflowId, signal, { kind, number });
@@ -158,8 +165,12 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
     void refresh(controller.signal).catch(problem => {
       if (!controller.signal.aborted) setError(apiMessage(problem, '无法加载这个工作流。'));
     });
-    return () => { controller.abort(); actionController.current?.abort(); };
-  }, [refresh]);
+    return () => {
+      controller.abort();
+      actionController.current?.abort();
+      if (reviewFrame.current !== undefined) cancelAnimationFrame(reviewFrame.current);
+    };
+  }, [refresh, loadAttempt]);
 
   const status = snapshot?.run.status;
   const active = node.active && status !== undefined && activeContent.has(status);
@@ -193,12 +204,13 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
   }, [historyOpen, historyRevision, historyRunId]);
 
   async function runAction(label: string, fingerprint: string, execute: (key: string, signal: AbortSignal) => Promise<void | string>) {
-    if (actionController.current) return;
+    if (actionController.current) return false;
     const controller = new AbortController();
     actionController.current = controller;
     if (attempt.current?.fingerprint !== fingerprint) attempt.current = { fingerprint, key: crypto.randomUUID() };
     setBusy(label);
     setError('');
+    setNotice('');
     setStream(undefined);
     try {
       const nextId = await execute(attempt.current.key, controller.signal);
@@ -211,9 +223,10 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
         setPlanTarget(undefined);
         setHistoryRevision(value => value + 1);
         onUpdated(nextId || undefined);
+        return true;
       }
     } catch (problem) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return false;
       setError(apiMessage(problem, '操作失败，请刷新工作流后重试。'));
       const latest = await refresh(controller.signal).catch(() => undefined);
       if (latest && (latest.run.status !== status || latest.run.topic_round !== snapshot?.run.topic_round ||
@@ -230,20 +243,35 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
       }
       if (actionController.current === controller) actionController.current = null;
     }
+    return false;
   }
 
   function submitReview(decision: Review) {
-    void runAction('正在提交审核…', JSON.stringify(decision), (key, signal) =>
-      service.review(workflowId, decision, key, (text, version) => {
-        if (!signal.aborted) setStream(previous => ({
-          version, text: (previous?.version === version ? previous.text : '') + text,
-        }));
-      }, signal));
+    let output: { version: number; text: string } | undefined;
+    void runAction(decision.action === 'approve' ? '正在提交通过…' : '正在提交驳回…',
+      JSON.stringify(decision), async (key, signal) => {
+        try {
+          await service.review(workflowId, decision, key, (text, version) => {
+            if (signal.aborted) return;
+            output = { version, text: (output?.version === version ? output.text : '') + text };
+            if (reviewFrame.current !== undefined) return;
+            reviewFrame.current = requestAnimationFrame(() => {
+              reviewFrame.current = undefined;
+              if (!signal.aborted) setStream(output);
+            });
+          }, signal);
+        } finally {
+          if (reviewFrame.current !== undefined) cancelAnimationFrame(reviewFrame.current);
+          reviewFrame.current = undefined;
+        }
+      }).then(saved => {
+        if (saved) setNotice(decision.action === 'approve' ? '审核通过。' : '已记录驳回意见。');
+      });
   }
 
-  if (!snapshot) return <section className="surface empty-state" role="status">
-    <h2>{error || '正在读取节点…'}</h2>
-    {error && <button className="btn-secondary" onClick={() => window.location.reload()}>重新加载</button>}
+  if (!snapshot) return <section className="surface">
+    {error ? <ErrorState message={error} onRetry={() => { setError(''); setLoadAttempt(value => value + 1); }} />
+      : <LoadingSkeleton label="正在读取节点…" />}
   </section>;
 
   const { run, topics, article, images } = snapshot;
@@ -282,8 +310,8 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
   }
 
   return (
-    <div className="detail-grid">
-      <section className="surface work-panel">
+    <div className="detail-grid panel-enter">
+      <section className="surface work-panel" data-review={hasReview}>
         <header className="section-heading">
           <div className="content-node-head">
             <h2>{stream ? '正在生成文章' : kind === 'topics' ? '候选选题' : articleReview ? '文章草稿'
@@ -291,12 +319,15 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
             {kind === 'topics' && number && <span className="version-tag">第 {number} 轮</span>}
             {article && !stream && <span className="version-tag">V{article.display_version ?? article.article_version}</span>}
           </div>
-          {canCompare && <button className="btn-quiet" type="button" aria-pressed={!!comparison}
+          {canCompare && <button className="btn-quiet" type="button" aria-pressed={!!comparison} disabled={comparing}
             onClick={() => {
               if (comparison) { setComparison(undefined); return; }
-              if (parent?.number) void contentCanvasApi.article(parent.run_id, parent.number).then(setComparison)
-                .catch(problem => setError(apiMessage(problem, '无法读取上一版文章。')));
-            }}>{comparison ? '关闭版本对照' : '与 V' + parent?.version + ' 对照'}</button>}
+              if (!parent?.number) return;
+              setComparing(true);
+              void contentCanvasApi.article(parent.run_id, parent.number).then(setComparison)
+                .catch(problem => setError(apiMessage(problem, '无法读取上一版文章。')))
+                .finally(() => setComparing(false));
+            }}>{comparing ? '正在读取上一版…' : comparison ? '关闭版本对照' : '与 V' + parent?.version + ' 对照'}</button>}
           {kind === 'images' && parent?.article_id && <button className="btn-quiet" type="button"
             onClick={() => onSelect(parent.id)}>查看来源{parent.title}</button>}
         </header>
@@ -311,7 +342,7 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
                 <span><small>候选 {index + 1}</small>{topic.title}</span>
               </label>)}
             </fieldset> : kind === 'article' && article && !active ?
-            comparison ? <div className="article-compare">
+            comparison ? <div className="article-compare panel-enter">
               {comparisonColumn(comparison, parent)}
               {comparisonColumn(article, node)}
             </div> : <ArticleBody text={article.content} /> :
@@ -348,9 +379,11 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
             </div>}
           {kind === 'images' && images.length > 0 && run.error && <p className="form-error" role="alert">{run.error}</p>}
           {error && <p className="form-error" role="alert">{error}</p>}
-          {busy && <p className="muted" role="status">{busy}</p>}
-          {rejecting && (hasReview || canForkArticle) && <label className="form-stack review-feedback">修改意见
-            <textarea rows={3} maxLength={2000} value={feedback} disabled={Boolean(busy)}
+          <div aria-live="polite" aria-atomic="true">
+            {(busy || notice) && <p className="inline-feedback">{busy || notice}</p>}
+          </div>
+          {rejecting && (hasReview || canForkArticle) && <label className="form-stack review-feedback panel-enter">修改意见
+            <textarea autoFocus rows={3} maxLength={2000} value={feedback} disabled={Boolean(busy)}
               onChange={event => setFeedback(event.target.value)} placeholder="说明希望调整的内容" />
           </label>}
           {planSource && <ContentImagePlan key={planSource.article_id} sourceTitle={planSource.title}
@@ -379,9 +412,7 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
           {canRetryVisuals && <button className="btn-primary" disabled={Boolean(busy)} onClick={() => {
             void runAction('正在重试配图描述…', 'retry-visuals', (key, signal) => service.retryVisuals(workflowId, key, signal));
           }}>重试配图描述</button>}
-          {canCancel && !rejecting && <button className="btn-quiet" type="button" disabled={Boolean(busy)} onClick={() => {
-            if (window.confirm('确认取消当前工作流？')) void runAction('正在取消…', 'cancel', (key, signal) => service.cancel(workflowId, key, signal));
-          }}>取消工作流</button>}
+          {canCancel && !rejecting && <button className="btn-quiet" type="button" disabled={Boolean(busy)} onClick={() => { setError(''); setConfirmCancel(true); }}>取消工作流</button>}
           {hasReview && (rejecting ? <>
             <button className="btn-secondary" disabled={Boolean(busy)} onClick={() => setRejecting(false)}>返回审核</button>
             <button className="btn-primary" disabled={Boolean(busy) || !feedback.trim()} onClick={() => {
@@ -399,6 +430,10 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
           </>)}
         </footer>}
       </section>
+      <ConfirmDialog open={confirmCancel} title="取消当前工作流？" confirmLabel="确认取消" pendingLabel="正在取消…"
+        pending={!!busy} error={confirmCancel ? error : undefined} onClose={() => setConfirmCancel(false)}
+        onConfirm={() => void runAction('正在取消…', 'cancel', (key, signal) => service.cancel(workflowId, key, signal))
+          .then(saved => { if (saved) setConfirmCancel(false); })} />
       <aside className="surface work-sidebar">
         <div className="section-heading"><h2>创作参考</h2></div>
         <div className="work-body">
@@ -413,10 +448,11 @@ function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
           <details className="form-disclosure" onToggle={event => setHistoryOpen(event.currentTarget.open)}>
             <summary>{historyNode.version ? `V${historyNode.version} 审核历史` : '审核历史'}</summary>
             {historyError ? <p role="status">{historyError}</p> : !nodeHistory ? <p>正在读取…</p> : nodeHistory.length === 0 ? <p>暂无审核记录</p> :
-              <dl className="reference-list">
+              <dl className="reference-list audit-timeline">
                 {nodeHistory.map((item, index) => <Fragment key={item.id ?? index}><div>
                   <dt>{item.stage === 'topic_review' ? '选题' : '文章'} · {item.action === 'approve' ? '通过' : '驳回'}</dt>
-                  <dd>{item.data?.feedback || (item.created_at ? formatCreatedAt(item.created_at) : '已提交')}</dd>
+                  {item.data?.feedback && <dd>{item.data.feedback}</dd>}
+                  {item.created_at && <dd><time dateTime={item.created_at}>{formatCreatedAt(item.created_at)}</time></dd>}
                 </div></Fragment>)}
               </dl>}
           </details>

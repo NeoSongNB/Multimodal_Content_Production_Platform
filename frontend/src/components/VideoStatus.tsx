@@ -5,5 +5,5 @@ const labels: Record<string, string> = {
 
 export default function VideoStatus({ status }: { status: string }) {
   const tone = status === 'completed' ? 'green' : status === 'failed' ? 'red' : status === 'pending' ? 'neutral' : 'indigo';
-  return <span className={'status-pill ' + tone}><i />{labels[status] ?? status}</span>;
+  return <span className={'status-pill ' + tone}><i aria-hidden="true" />{labels[status] ?? status}</span>;
 }

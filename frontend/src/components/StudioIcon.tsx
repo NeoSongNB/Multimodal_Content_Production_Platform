@@ -11,6 +11,7 @@ const paths = {
   upload: 'M12 16V4m-4 4 4-4 4 4M5 16v4h14v-4',
   plus: 'M12 5v14M5 12h14',
   back: 'm11 6-6 6 6 6m-6-6h14',
+  copy: 'M8 16H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2m-6 12h8a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2z',
   check: 'm5 12 4 4L19 6',
   download: 'M12 4v12m-4-4 4 4 4-4M5 16v4h14v-4',
 } as const;

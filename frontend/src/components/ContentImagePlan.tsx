@@ -14,9 +14,9 @@ export default function ContentImagePlan({ sourceTitle, busy, onClose, onSubmit 
     form.current?.focus();
   }, []);
 
-  return <form ref={form} tabIndex={-1} aria-labelledby={titleId} className="image-plan-form form-stack" onSubmit={event => {
+  return <form ref={form} tabIndex={-1} aria-labelledby={titleId} className="image-plan-form form-stack panel-enter" onSubmit={event => {
     event.preventDefault();
-    onSubmit(count);
+    if (!busy) onSubmit(count);
   }}>
     <h3 id={titleId}>{sourceTitle} · 新建配图方案</h3>
     <label className="image-plan-count">配图数量
@@ -28,7 +28,7 @@ export default function ContentImagePlan({ sourceTitle, busy, onClose, onSubmit 
     <p className="muted">本步调用一次文本模型提炼视觉方案，可能消耗额度。审核后可逐个选择生图。</p>
     <div className="button-row">
       <button type="button" className="btn-secondary" disabled={busy} onClick={onClose}>取消</button>
-      <button type="submit" className="btn-primary" disabled={busy}>提炼视觉方案</button>
+      <button type="submit" className="btn-primary" disabled={busy}>{busy ? '正在提交…' : '提炼视觉方案'}</button>
     </div>
   </form>;
 }

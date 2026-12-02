@@ -1,7 +1,8 @@
 import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
 import type { CanvasNode } from '../types/content';
-import { activeContent, contentStatuses, type ContentStatus } from '../types/content';
+import { activeContent, type ContentStatus as RunStatus } from '../types/content';
+import ContentStatus from './ContentStatus';
 import StudioIcon from './StudioIcon';
 import './contentCanvas.css';
 
@@ -52,11 +53,13 @@ function edgePath(from: Point, to: Point) {
   return `M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`;
 }
 
-function nodeStatus(node: CanvasNode) {
-  if (node.status === 'approved') return '已通过';
-  if (node.status === 'saved') return '已保存';
-  if (node.status === 'completed' && node.kind === 'images') return '已保存';
-  return contentStatuses[node.status as ContentStatus] ?? node.status;
+function nodePhase(node: CanvasNode) {
+  if (node.status === 'pending') return 'queued';
+  if (node.status.endsWith('_pending')) return 'review';
+  if (node.status.includes('failed')) return 'failed';
+  if (node.status === 'cancelled') return 'cancelled';
+  if (node.active && activeContent.has(node.status as RunStatus)) return 'running';
+  return 'settled';
 }
 
 export default function ContentCanvas({ nodes, selected, onSelect }: {
@@ -110,7 +113,7 @@ export default function ContentCanvas({ nodes, selected, onSelect }: {
   useEffect(() => {
     const frame = requestAnimationFrame(() => revealSelection());
     return () => cancelAnimationFrame(frame);
-  }, [selected]);
+  }, [selected, size.width, size.height]);
 
   function fitCanvas() {
     const cards = [...positions.values()];
@@ -250,6 +253,7 @@ export default function ContentCanvas({ nodes, selected, onSelect }: {
               const to = positions.get(node.id);
               if (!from || !to) return null;
               return <path key={node.id} d={edgePath(from, to)} className={selected === node.id || selected === node.parent_id ? 'canvas-edge is-selected' : 'canvas-edge'}
+                data-phase={nodePhase(node)}
                 fill="none" markerEnd={'url(#' + marker + ')'} />;
             })}
           </svg>
@@ -258,12 +262,8 @@ export default function ContentCanvas({ nodes, selected, onSelect }: {
             {lane.items.map(node => {
               const isSelected = node.id === selected;
               const position = positions.get(node.id)!;
-              const tone = node.status === 'approved' || node.status === 'completed' ? 'green'
-                : node.status === 'failed' || node.status === 'partial_failed' ? 'red'
-                : node.status.endsWith('_pending') ? 'amber'
-                : activeContent.has(node.status as ContentStatus) ? 'indigo' : 'neutral';
               return <button key={node.id} type="button" data-canvas-node={node.id}
-                data-dragging={node.id === dragging} className="canvas-node"
+                data-dragging={node.id === dragging} data-phase={nodePhase(node)} className="canvas-node"
                 style={{ left: position.x, top: position.y, width: cardWidth, height: cardHeight }}
                 aria-pressed={isSelected} onClick={() => onSelect(node)}
                 onFocus={event => { if (event.currentTarget.matches(':focus-visible')) reveal(position); }}
@@ -273,7 +273,7 @@ export default function ContentCanvas({ nodes, selected, onSelect }: {
                   <span className="canvas-node-title">{node.title}</span>
                   {node.subtitle && <span className="canvas-node-subtitle" title={node.subtitle}>{node.subtitle}</span>}
                 </span>
-                <span className={'status-pill ' + tone}>{nodeStatus(node)}</span>
+                <ContentStatus status={node.status} />
               </button>;
             })}
           </div>)}

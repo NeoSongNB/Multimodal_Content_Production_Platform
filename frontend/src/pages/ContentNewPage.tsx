@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useUnsavedChanges } from '../utils/useUnsavedChanges';
+import ConfirmDialog from '../components/ConfirmDialog';
 import StudioIcon from '../components/StudioIcon';
 import ReferenceAssets from '../components/ReferenceAssets';
 import { apiMessage } from '../services/api';
@@ -19,6 +21,9 @@ export default function ContentNewPage() {
   const [hydrating, setHydrating] = useState(Boolean(initial.clipIds.length || initial.assetIds.length));
   const [addingFolder, setAddingFolder] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  useUnsavedChanges(dirty);
   const [error, setError] = useState('');
   const attempt = useRef<{ fingerprint: string; key: string } | null>(null);
   const submission = useRef<AbortController | null>(null);
@@ -60,10 +65,15 @@ export default function ContentNewPage() {
 
   return (
     <>
-      <Link className="back-link" to="/content"><StudioIcon name="back" />工作流列表</Link>
+      <Link className="back-link" to="/content" onClick={event => {
+        if (dirty && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+          event.preventDefault();
+          setConfirmLeave(true);
+        }
+      }}><StudioIcon name="back" />工作流列表</Link>
       <header className="page-heading"><div><h1>新建图文</h1><p>填写选题方向，按需添加参考素材。</p></div></header>
-      <form className="surface editorial-form form-stack" onSubmit={submit}>
-        <label>选题方向<textarea name="direction" rows={4} maxLength={300} required placeholder="例如：把一场产品直播拆成三条可以独立发布的内容" /></label>
+      <form className="surface editorial-form form-stack" onSubmit={submit} onChange={() => setDirty(true)} aria-busy={busy}>
+        <label>选题方向<textarea name="direction" rows={4} maxLength={300} required aria-describedby={error ? 'content-create-error' : undefined} placeholder="例如：把一场产品直播拆成三条可以独立发布的内容" /></label>
         <details className="form-disclosure">
           <summary>创作设置</summary>
           <div className="form-grid">
@@ -74,12 +84,20 @@ export default function ContentNewPage() {
             <label>最多字数<input name="max" type="number" min={1} max={4000} step={1} defaultValue={1200} required /></label>
           </div>
         </details>
-        <ReferenceAssets initial={initial} selection={references} onChange={setReferences}
+        <ReferenceAssets initial={initial} selection={references} onChange={selection => {
+          setReferences(selection);
+          if (!hydrating) setDirty(true);
+        }}
           hydrating={hydrating} onHydrated={setHydrating} addingFolder={addingFolder} onFolderPending={setAddingFolder} />
-        {error && <p role="alert" className="form-error">{error}</p>}
-        <div className="form-actions"><Link className="btn-secondary" to="/content">取消</Link>
+        {error && <p id="content-create-error" role="alert" className="form-error panel-enter">{error}</p>}
+        <div className="form-actions"><button type="button" className="btn-secondary" onClick={() => {
+          if (dirty) setConfirmLeave(true);
+          else navigate('/content');
+        }}>取消</button>
           <button className="btn-primary" disabled={busy || hydrating || addingFolder}>{busy ? '正在创建…' : '生成候选选题'}</button></div>
       </form>
+      <ConfirmDialog open={confirmLeave} title="放弃这份未提交的图文草稿？" confirmLabel="放弃草稿"
+        onClose={() => setConfirmLeave(false)} onConfirm={() => navigate('/content')} />
     </>
   );
 }

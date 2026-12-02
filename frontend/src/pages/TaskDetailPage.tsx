@@ -1,6 +1,9 @@
 import { zipSync } from 'fflate';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
+import { ErrorState, LoadingSkeleton } from '../components/AsyncState';
+import ProgressIndicator from '../components/ProgressIndicator';
+import { useUnsavedChanges } from '../utils/useUnsavedChanges';
 import ClipCard from '../components/ClipCard';
 import ClipTranscript from '../components/ClipTranscript';
 import LocalClipExportModal from '../components/LocalClipExportModal';
@@ -9,7 +12,7 @@ import VideoStatus from '../components/VideoStatus';
 import VideoEvidencePanel from '../components/VideoEvidencePanel';
 import {
   apiMessage, apiStatus, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
-  type TranscriptSegment,
+  type ProgressUpdate, type TranscriptSegment,
 } from '../services/api';
 import { archiveFile, assetError, getClipAssets, type UploadJob } from '../services/assets';
 import { exportVideoClipsLocally, type LocalClipExportProgress } from '../services/videoClipExporter';
@@ -30,9 +33,12 @@ export default function TaskDetailPage() {
   const [retrying, setRetrying] = useState(false);
   const [needsUpload, setNeedsUpload] = useState(false);
   const [newName, setNewName] = useState<string | null>(null);
+  const [nameNotice, setNameNotice] = useState('');
+  useUnsavedChanges(newName !== null && newName !== task?.video_filename);
   const [savingName, setSavingName] = useState(false);
   const [savingSelection, setSavingSelection] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportSession, setExportSession] = useState(0);
   const [archivedClips, setArchivedClips] = useState<Record<string, string>>({});
   const [archiving, setArchiving] = useState(false);
   const [archives, setArchives] = useState<{ job: UploadJob; status: string; id?: string; failed?: boolean }[]>([]);
@@ -83,10 +89,12 @@ export default function TaskDetailPage() {
     if (!active) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let frame: number | undefined;
+    let pending: ProgressUpdate | undefined;
     const terminal = (status: string) => ['completed', 'failed'].includes(status);
     async function refresh() {
       const fresh = await getTask(taskId);
-      if (!controller.signal.aborted) { setTask(fresh); setConnectionBusy(false); }
+      if (!controller.signal.aborted) { setTask(fresh); setLoadError(''); }
       return terminal(fresh.status);
     }
     async function connect() {
@@ -94,14 +102,33 @@ export default function TaskDetailPage() {
         if (await refresh() || controller.signal.aborted) return;
         await subscribeTaskProgress(taskId, update => {
           if (terminal(update.status) || controller.signal.aborted) return;
-          setQueue(update.queue_position ?? null);
-          setTask(current => current && {
-            ...current, status: update.status, progress: update.progress, progress_message: update.message,
-            branch_status: update.branch_status ?? current.branch_status,
+          pending = { ...update, branch_status: update.branch_status ?? pending?.branch_status };
+          if (frame !== undefined) return;
+          frame = requestAnimationFrame(() => {
+            frame = undefined;
+            const latest = pending;
+            pending = undefined;
+            if (!latest || controller.signal.aborted) return;
+            setConnectionBusy(false);
+            setQueue(latest.queue_position ?? null);
+            setTask(current => {
+              const branch = latest.branch_status ?? current?.branch_status;
+              if (!current || (current.status === latest.status && current.progress === latest.progress &&
+                  current.progress_message === latest.message &&
+                  JSON.stringify(current.branch_status) === JSON.stringify(branch))) return current;
+              return { ...current, status: latest.status, progress: latest.progress, progress_message: latest.message, branch_status: branch };
+            });
           });
         }, controller.signal);
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        frame = undefined;
+        pending = undefined;
         if (!controller.signal.aborted && await refresh()) return;
+        if (!controller.signal.aborted) setConnectionBusy(true);
       } catch (problem) {
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        frame = undefined;
+        pending = undefined;
         if (controller.signal.aborted) return;
         if (apiStatus(problem) === 404) {
           setTask(undefined);
@@ -113,7 +140,11 @@ export default function TaskDetailPage() {
       if (!controller.signal.aborted) timer = setTimeout(connect, 2000);
     }
     void connect();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
   }, [taskId, active]);
 
   useEffect(() => {
@@ -131,9 +162,11 @@ export default function TaskDetailPage() {
     if (!newName?.trim() || savingName) return;
     setSavingName(true);
     setError('');
+    setNameNotice('');
     try {
       setTask(await renameTask(taskId, newName.trim()));
       setNewName(null);
+      setNameNotice('任务名称已保存。');
     } catch (problem) {
       setError(apiMessage(problem, '无法保存任务名称。'));
     } finally {
@@ -277,9 +310,9 @@ export default function TaskDetailPage() {
   }
 
   const back = <Link className="back-link" to="/tasks"><StudioIcon name="back" />视频任务</Link>;
-  if (!task) return <>{back}<section className="surface empty-state" role="status">
-    <h1>{loadError || '正在加载视频任务…'}</h1>
-    {loadError && <button className="btn-secondary" onClick={() => { setLoadError(''); setReloading(value => value + 1); }}>重新加载</button>}
+  if (!task) return <>{back}<section className="surface">
+    {loadError ? <ErrorState message={loadError} onRetry={() => { setLoadError(''); setReloading(value => value + 1); }} />
+      : <LoadingSkeleton label="正在加载视频任务…" />}
   </section></>;
 
   const duration = formatTaskDuration(task.video_duration);
@@ -295,17 +328,18 @@ export default function TaskDetailPage() {
           }}>
             <input className="rename-input" aria-label="任务名称" value={newName} required maxLength={500} autoFocus
               onChange={event => setNewName(event.target.value)} disabled={savingName} />
-            <button className="btn-primary" disabled={savingName}>保存</button>
+            <button className="btn-primary" disabled={savingName}>{savingName ? '正在保存…' : '保存'}</button>
             <button className="btn-secondary" type="button" disabled={savingName} onClick={() => setNewName(null)}>取消</button>
           </form>}
           <p>{duration && duration + ' · '}{formatCreatedAt(task.created_at)}</p>
         </div>
         <div className="button-row">
-          <VideoStatus status={task.status} />
-          {newName === null && <button className="btn-secondary" onClick={() => setNewName(task.video_filename)}>重命名</button>}
+          <span role="status"><VideoStatus status={task.status} /></span>
+          {newName === null && <button className="btn-secondary" onClick={() => { setNameNotice(''); setNewName(task.video_filename); }}>重命名</button>}
         </div>
       </header>
       {error && <p className="form-error page-error" role="alert">{error}</p>}
+      {nameNotice && <p className="inline-feedback page-error" role="status">{nameNotice}</p>}
       {multimodal && <section className="surface work-panel">
         <header className="section-heading">
           <h2>{task.analysis_mode === 'visual_only' ? '仅画面' : '多模态'}分析</h2>
@@ -334,7 +368,7 @@ export default function TaskDetailPage() {
             {task.warnings?.map(warning => <li key={warning}>{warning}</li>)}
           </ul>}
           {task.degraded && ready && <Link className="back-link" to="/upload">新建分析任务</Link>}
-          {evidenceOpen && <div id="video-evidence">
+          {evidenceOpen && <div id="video-evidence" className="panel-enter">
             {evidenceClipId && <p>所选片段引用的证据</p>}
             <VideoEvidencePanel key={taskId + task.status + (evidenceClipId ?? '')} taskId={taskId} clipId={evidenceClipId} />
           </div>}
@@ -344,8 +378,8 @@ export default function TaskDetailPage() {
         <header className="section-heading"><h2>视频分析</h2>{active && !transcribing && <span className="tabular">{task.progress}%</span>}</header>
         <div className="work-body form-stack">
           <p role="status">{task.error_message || task.progress_message}</p>
-          {active && <progress max={100} value={transcribing ? undefined : task.progress}
-            aria-label={transcribing ? '语音转录中' : '视频分析进度'} />}
+          {active && <ProgressIndicator value={transcribing ? undefined : task.progress}
+            label={transcribing ? '语音转录中' : '视频分析进度'} />}
           {task.status === 'pending' && queue !== null && <p className="muted">你前面有 {queue} 个待处理任务。</p>}
           {connectionBusy && active && <p className="muted" role="status">进度连接已断开，正在重新连接。</p>}
           {task.status === 'failed' && <div className="button-row">
@@ -354,7 +388,7 @@ export default function TaskDetailPage() {
           </div>}
         </div>
       </section>}
-      {ready && <div className="detail-grid">
+      {ready && <div className="detail-grid panel-enter">
         <section className="surface work-panel">
           <div className="section-heading">
             <h2>片段方案 <span className="muted">{task.clips.length}</span></h2>
@@ -374,7 +408,7 @@ export default function TaskDetailPage() {
                 return <Fragment key={clip.id}>
                   {clip.is_supplemental && !task.clips[index - 1]?.is_supplemental &&
                     <div className="section-heading"><h3>候选外片段</h3></div>}
-                  <div className="clip-row" id={'clip-' + clip.id}>
+                  <div className="clip-row" data-evidence={evidenceOpen && evidenceClipId === clip.id} id={'clip-' + clip.id}>
                     <label className="clip-select">
                       <input type="checkbox" aria-label={'选择片段 ' + clip.title} checked={Boolean(clip.is_selected)} disabled={savingSelection || exporting}
                         onChange={event => { void selectClips([clip.id], event.target.checked); }} />
@@ -406,7 +440,9 @@ export default function TaskDetailPage() {
               有 {task.skipped_supplemental_count} 段候选外时间没有转录文字，裁切时会跳过。
             </p>}
             <button className="btn-primary" disabled={!selectedClips.length || savingSelection || exporting || archiving} onClick={() => {
-              setExportMessage(''); setExportOpen(true);
+              setExportMessage('');
+              setExportSession(value => value + 1);
+              setExportOpen(true);
             }}>裁切并保存到素材中心</button>
             {archives.length > 0 && <ul className="form-stack" aria-live="polite">{archives.map(({ job, status, id, failed }) =>
               <li key={job.key} className="form-stack">
@@ -435,7 +471,7 @@ export default function TaskDetailPage() {
           </details>
         </div>
       </section>}
-      {exportOpen && <LocalClipExportModal taskFilename={task.video_filename} clipCount={selectedClips.length}
+      {ready && <LocalClipExportModal key={exportSession} open={exportOpen} taskFilename={task.video_filename} clipCount={selectedClips.length}
         exporting={exporting} exportMessage={exportMessage} progress={exportProgress}
         onClose={() => { if (!exporting) setExportOpen(false); }} onConfirm={exportClips} onCancelExport={() => clipExport.current?.abort()} />}
     </>

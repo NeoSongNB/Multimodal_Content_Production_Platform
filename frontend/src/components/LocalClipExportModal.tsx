@@ -1,10 +1,12 @@
 import { useMemo, useRef, useState } from 'react';
 
+import StudioDialog from './StudioDialog';
 import { formatFileSize } from '../services/audioExtractor';
 import type { LocalClipExportProgress } from '../services/videoClipExporter';
 import { evaluateVideoSelection } from '../utils/videoFileMatch';
 
 interface LocalClipExportModalProps {
+  open: boolean;
   taskFilename: string;
   clipCount: number;
   exporting: boolean;
@@ -16,6 +18,7 @@ interface LocalClipExportModalProps {
 }
 
 export default function LocalClipExportModal({
+  open,
   taskFilename,
   clipCount,
   exporting,
@@ -55,23 +58,16 @@ export default function LocalClipExportModal({
   const canStart = !!selectedFile && selectionResult?.isVideoLike && (archive || downloadCopy);
 
   return (
-    <div
-      className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50"
-      onClick={() => !exporting && onClose()}
-    >
-      <div
-        className="bg-slate-100 border border-slate-200 rounded-2xl p-6 w-[520px] max-w-[92vw] shadow-2xl"
-        role="dialog" aria-modal="true" aria-labelledby="clip-export-heading"
-        onClick={(event) => event.stopPropagation()}
-        onKeyDown={event => { if (event.key === 'Escape' && !exporting) onClose(); }}
-      >
+    <StudioDialog open={open} wide locked={exporting} onClose={onClose}
+      labelledBy="clip-export-heading" describedBy="clip-export-description">
+      <div className="p-5 sm:p-6">
         <h3 id="clip-export-heading" className="text-lg font-bold mb-1">裁切所选片段</h3>
-        <p className="text-sm text-slate-600 mb-4">
+        <p id="clip-export-description" className="text-sm text-slate-600 mb-4">
           选择本任务的原视频。在浏览器裁切 {clipCount} 段后，可下载、归档或同时执行。
         </p>
 
         <div
-          className={`rounded-2xl border-2 border-dashed transition-all duration-200 p-5 mb-4 cursor-pointer ${
+          className={`upload-zone !block !min-h-0 rounded-2xl border-2 border-dashed p-5 mb-4 cursor-pointer ${
             isDragging
               ? 'border-violet-500 bg-violet-500/10'
               : 'border-slate-300 bg-white hover:border-slate-500'
@@ -155,7 +151,7 @@ export default function LocalClipExportModal({
         </label>
 
         {progress && (
-          <div className="mb-4 rounded-xl bg-slate-50 border border-slate-200 px-4 py-3">
+          <div role="status" className="mb-4 rounded-xl bg-slate-50 border border-slate-200 px-4 py-3">
             <p className="text-sm text-indigo-700">{progress.message}</p>
             <p className="text-xs text-slate-600 mt-1">
               {progress.stage === 'clipping'
@@ -170,7 +166,7 @@ export default function LocalClipExportModal({
         )}
 
         {exportMessage && (
-          <p className="text-xs text-slate-700 bg-white border border-slate-200 rounded-lg px-3 py-2 mb-4">
+          <p role="status" className="text-xs text-slate-700 bg-white border border-slate-200 rounded-lg px-3 py-2 mb-4">
             {exportMessage}
           </p>
         )}
@@ -180,7 +176,7 @@ export default function LocalClipExportModal({
             <button
               type="button"
               onClick={onCancelExport}
-              className="px-4 py-2 text-sm text-amber-800 hover:text-amber-800 transition-colors"
+              className="btn-secondary"
             >
               取消切片
             </button>
@@ -188,7 +184,7 @@ export default function LocalClipExportModal({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-sm text-slate-600 hover:text-white transition-colors"
+              className="btn-secondary"
             >
               关闭
             </button>
@@ -201,12 +197,12 @@ export default function LocalClipExportModal({
               if (!selectedFile) return;
               await onConfirm(selectedFile, downloadCopy, archive);
             }}
-            className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-600 text-white rounded-lg text-sm font-medium transition-colors"
+            className="btn-primary"
           >
             {exporting ? '切片中...' : '开始裁切'}
           </button>
         </div>
       </div>
-    </div>
+    </StudioDialog>
   );
 }

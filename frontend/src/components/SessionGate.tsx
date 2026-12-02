@@ -19,6 +19,7 @@ export default function SessionGate({ children }: { children: ReactNode }) {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     const fields = new FormData(event.currentTarget);
     setBusy(true);
     setError('');
@@ -33,7 +34,7 @@ export default function SessionGate({ children }: { children: ReactNode }) {
 
   return (
     <main className="studio-login">
-      <section className="surface login-panel">
+      <section className="surface login-panel panel-enter">
         <span className="brand-mark"><StudioIcon name="studio" /></span>
         <h1>内容工坊</h1>
         <p className="muted">视频裁切与图文生产工作台</p>
@@ -45,7 +46,7 @@ export default function SessionGate({ children }: { children: ReactNode }) {
             <label>密码<input name="password" type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
               minLength={8} maxLength={128} required /></label>
             {error && <p role="alert" className="form-error">{error}</p>}
-            <button className="btn-primary" disabled={busy}>{mode === 'login' ? '登录' : '注册'}</button>
+            <button className="btn-primary" disabled={busy}>{busy ? '正在提交…' : mode === 'login' ? '登录' : '注册'}</button>
             <button type="button" className="btn-quiet" disabled={busy} onClick={() => {
               setError('');
               setMode(mode === 'login' ? 'register' : 'login');
