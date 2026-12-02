@@ -13,7 +13,7 @@ from app.api.assets import Assets
 from app.assets.models import Asset, now
 from app.assets.storage import get_storage
 from app.content.asset_output import stored_image
-from app.content.canvas import article_node, image_node, read_canvas, stored_topics, topic_node
+from app.content.canvas import article_can_plan_images, article_node, image_node, read_canvas, stored_topics, topic_node
 from app.content.context import load_clip_context
 from app.content.models import ContentAction, ContentArticle, ContentRun, ContentTopicRound, GeneratedImage
 from app.content.runtime import ACTIVE_STATUSES, expire_interrupted, launch, validate_provider_config
@@ -428,8 +428,16 @@ async def image_plan(workflow_id: UUID, data: ImagePlan, assets: Assets, key: Id
     if old:
         return {"node_id": image_node(old.id)}
     article, source = await branch_article(assets, root, data.article_id)
-    if source.state.get("approved_article_version") != article.version:
-        raise HTTPException(409, "请先通过本版文章的审核")
+    if not article_can_plan_images(source, article.version):
+        review_id = await assets.db.scalar(select(ContentAction.id).where(
+            ContentAction.workflow_id == source.id,
+            ContentAction.kind == "review",
+            ContentAction.data["stage"].as_string() == "article_review",
+            ContentAction.data["action"].as_string().in_(("approve", "reject")),
+            ContentAction.data["data"]["article_version"].as_integer() == article.version,
+        ).limit(1))
+        if not article_can_plan_images(source, article.version, reviewed=review_id is not None):
+            raise HTTPException(409, "请先通过本版文章的审核")
     requested = {asset_id for asset_id in data.slots if asset_id}
     if len(requested) != sum(asset_id is not None for asset_id in data.slots):
         raise HTTPException(422, "同一张旧图片只能选一次")

@@ -117,6 +117,7 @@ export interface CanvasNode extends NodeScope {
   subtitle?: string | null;
   feedback?: string;
   status: ContentStatus | 'approved' | 'saved';
+  can_plan_images?: boolean;
   active: boolean;
 }
 

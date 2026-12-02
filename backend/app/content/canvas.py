@@ -24,6 +24,17 @@ def image_node(run_id):
     return f"images:{run_id}"
 
 
+def article_review_pending(run, version):
+    return run.status == "article_review_pending" and version == run.state.get("article_version")
+
+
+def article_can_plan_images(run, version, reviewed=False):
+    return not article_review_pending(run, version) and (
+        reviewed or version == run.state.get("approved_article_version")
+        or version < (run.state.get("article_version") or 0)
+    )
+
+
 async def stored_topics(db, run, number):
     snapshot = await db.get(ContentTopicRound, (run.id, number))
     if snapshot:
@@ -42,6 +53,7 @@ async def read_canvas(db, root):
         await expire_interrupted(db, run)
     run_ids = [run.id for run in runs]
     approved = defaultdict(lambda: {"topic_review": set(), "article_review": set()})
+    reviewed_articles = defaultdict(set)
     rounds, articles, images = defaultdict(dict), defaultdict(list), {}
     for row in await db.scalars(select(ContentTopicRound).where(ContentTopicRound.workflow_id.in_(run_ids))):
         rounds[row.workflow_id][row.number] = row.candidates
@@ -55,7 +67,10 @@ async def read_canvas(db, root):
         ContentAction.workflow_id.in_(run_ids), ContentAction.kind == "review",
     )):
         stage = action.data.get("stage")
-        if stage in {"topic_review", "article_review"} and action.data.get("action") == "approve":
+        decision = action.data.get("action")
+        if stage == "article_review" and decision in {"approve", "reject"}:
+            reviewed_articles[action.workflow_id].add(action.data["data"]["article_version"])
+        if stage in {"topic_review", "article_review"} and decision == "approve":
             target = "topic_round" if stage == "topic_review" else "article_version"
             approved[action.workflow_id][stage].add(action.data["data"][target])
 
@@ -84,7 +99,7 @@ async def read_canvas(db, root):
             parent = node_id
 
         for article in articles[run.id]:
-            current = run.status == "article_review_pending" and article.version == state.get("article_version")
+            current = article_review_pending(run, article.version)
             accepted = (article.version in approved[run.id]["article_review"]
                         or article.version == state.get("approved_article_version"))
             number = article.display_version or article.version
@@ -92,6 +107,8 @@ async def read_canvas(db, root):
             nodes.append(dict(id=node_id, kind="article", run_id=run.id, parent_id=parent,
                               article_id=article.id, number=article.version, version=number,
                               status="article_review_pending" if current else "approved" if accepted else "saved",
+                              can_plan_images=article_can_plan_images(
+                                  run, article.version, article.version in reviewed_articles[run.id]),
                               active=current, title=f"文章 V{number}", subtitle=state.get("selected_topic"),
                               feedback=origin.get("feedback") if article.version == 1 else None))
             parent = node_id

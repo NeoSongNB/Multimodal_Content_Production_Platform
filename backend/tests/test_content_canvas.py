@@ -80,6 +80,74 @@ async def test_completed_canvas_forks_article_and_keeps_reused_and_new_image_pla
 
 
 @pytest.mark.asyncio
+async def test_saved_article_can_create_its_own_plan_after_newer_version_has_images(env, monkeypatch):
+    client, sessions, _ = env
+    owner, _ = await account(client, sessions, "canvas-historical-article")
+    url, original = await advance_to_article(client, owner, {"topic_direction": "滑板入门"})
+    plan_url = url + "/image-plans"
+    old_plan = {"article_id": original["article_id"], "slots": [None]}
+    assert (await post(client, owner, plan_url, "draft-plan", old_plan)).status_code == 409
+
+    rewrite = await post(client, owner, url + "/resume/stream", "rewrite", {
+        "stage": "article_review", "action": "reject",
+        "data": {"article_version": original["article_version"], "feedback": "补充护具细节"},
+    })
+    assert rewrite.status_code == 200 and '"done"' in rewrite.text
+    await wait_status(client, owner, url, "article_review_pending")
+    revised = (await client.get(url + "/article", headers=owner)).json()
+    assert revised["content"] != original["content"]
+    original_node = "article:" + original["article_id"]
+    revised_node = "article:" + revised["article_id"]
+    pending_canvas = (await client.get(url + "/canvas", headers=owner)).json()
+    nodes = {node["id"]: node for node in pending_canvas["nodes"]}
+    assert nodes[original_node]["status"] == "saved" and nodes[original_node]["can_plan_images"]
+    assert nodes[revised_node]["status"] == "article_review_pending" and not nodes[revised_node]["can_plan_images"]
+    await approve(client, owner, url, revised, defer=True)
+
+    extracted = []
+    extract = runtime.MockContentProvider.extract_visuals
+
+    async def capture_source(self, article, count):
+        extracted.append((article, count))
+        return await extract(self, article, count)
+
+    monkeypatch.setattr(runtime.MockContentProvider, "extract_visuals", capture_source)
+
+    async def image_plan(key, body):
+        response = await post(client, owner, plan_url, key, body)
+        assert response.status_code == 202, response.text
+        node_id = response.json()["node_id"]
+        run_url = url.rsplit("/", 1)[0] + "/" + node_id.split(":")[1]
+        await wait_status(client, owner, run_url, "completed")
+        (image,) = (await client.get(run_url + "/outputs", headers=owner)).json()["image_generation_items"]
+        assert image["status"] == "completed" and image["asset_id"]
+        return node_id, run_url, image["asset_id"]
+
+    new_plan_id, new_plan_url, new_asset = await image_plan("newer-images", {
+        "article_id": revised["article_id"], "slots": [None],
+    })
+    old_plan_id, _, old_asset = await image_plan("older-images", old_plan)
+    replay = await post(client, owner, plan_url, "older-images", old_plan)
+    assert replay.status_code == 202 and replay.json()["node_id"] == old_plan_id
+    assert extracted == [(revised["content"], 1), (original["content"], 1)]
+    assert old_asset != new_asset
+    (new_image,) = (await client.get(new_plan_url + "/outputs", headers=owner)).json()["image_generation_items"]
+    assert new_image["asset_id"] == new_asset
+
+    canvas = (await client.get(url + "/canvas", headers=owner)).json()
+    nodes = {node["id"]: node for node in canvas["nodes"]}
+    assert nodes[original_node]["status"] == "saved" and nodes[original_node]["can_plan_images"]
+    assert nodes[revised_node]["status"] == "approved" and nodes[revised_node]["can_plan_images"]
+    assert nodes[old_plan_id]["parent_id"] == original_node
+    assert nodes[new_plan_id]["parent_id"] == revised_node
+    assert (await client.get(url + "/article?version=1", headers=owner)).json() == original
+    assert (await client.get(url + "/article", headers=owner)).json() == revised
+    history = (await client.get(url + "/history", headers=owner)).json()
+    assert [(item["action"], item["data"]["article_version"]) for item in history
+            if item["stage"] == "article_review"] == [("reject", 1), ("approve", 2)]
+
+
+@pytest.mark.asyncio
 async def test_failed_image_plan_opens_on_its_retryable_node_and_preserves_article(env, monkeypatch):
     client, sessions, _ = env
     owner, _ = await account(client, sessions, "canvas-image-retry")

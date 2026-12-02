@@ -1,16 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { contentCanvasApi } from '../services/contentApi';
 import { apiMessage } from '../services/api';
 import type { ReusableImage } from '../types/content';
 
-export default function ContentImagePlan({ workflowId, defaultCount, initialSlots, busy, onClose, onSave }: {
+export default function ContentImagePlan({ workflowId, sourceTitle, defaultCount, initialSlots, busy, onClose, onSave }: {
   workflowId: string;
+  sourceTitle: string;
   defaultCount: number;
   initialSlots?: (string | null)[];
   busy: boolean;
   onClose: () => void;
   onSave: (slots: (string | null)[]) => void;
 }) {
+  const form = useRef<HTMLFormElement>(null);
+  const titleId = useId();
   const [available, setAvailable] = useState<ReusableImage[]>([]);
   const [slots, setSlots] = useState(() =>
     (initialSlots ?? []).map(asset => ({ key: crypto.randomUUID(), asset })));
@@ -25,6 +28,10 @@ export default function ContentImagePlan({ workflowId, defaultCount, initialSlot
   ]);
 
   useEffect(() => {
+    form.current?.focus();
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     void contentCanvasApi.reusable(workflowId, controller.signal).then(items => {
       if (!controller.signal.aborted) {
@@ -37,11 +44,11 @@ export default function ContentImagePlan({ workflowId, defaultCount, initialSlot
     return () => controller.abort();
   }, [workflowId]);
 
-  return <form className="image-plan-form form-stack" onSubmit={event => {
+  return <form ref={form} tabIndex={-1} aria-labelledby={titleId} className="image-plan-form form-stack" onSubmit={event => {
     event.preventDefault();
     onSave(slots.map(slot => slot.asset));
   }}>
-    <h3>新建配图方案</h3>
+    <h3 id={titleId}>{sourceTitle} · 新建配图方案</h3>
     {error && <p className="form-error" role="alert">{error}</p>}
     {slots.map((slot, index) =>
       <div className="image-plan-slot" key={slot.key}>

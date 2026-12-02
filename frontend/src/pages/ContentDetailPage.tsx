@@ -118,6 +118,10 @@ export default function ContentDetailPage() {
   </>;
 }
 
+function canPlanImages(node?: CanvasNode): node is CanvasNode & { article_id: string } {
+  return !!node?.article_id && (node.can_plan_images ?? node.status === 'approved');
+}
+
 function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdated }: {
   rootId: string;
   node: CanvasNode;
@@ -127,7 +131,7 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
   onUpdated: (id?: string) => void;
 }) {
   const { run_id: workflowId, kind, number } = node;
-  const [planOpen, setPlanOpen] = useState(false);
+  const [planTarget, setPlanTarget] = useState<string>();
   const [comparison, setComparison] = useState<Article>();
   const [snapshot, setSnapshot] = useState<ContentSnapshot>();
   const [error, setError] = useState('');
@@ -142,6 +146,8 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
   const [historyRevision, setHistoryRevision] = useState(0);
   const actionController = useRef<AbortController | null>(null);
   const attempt = useRef<{ fingerprint: string; key: string } | undefined>(undefined);
+  const historyNode = kind === 'images' && parent?.kind === 'article' ? parent : node;
+  const historyRunId = historyNode.run_id;
 
   const refresh = useCallback(async (signal: AbortSignal) => {
     const next = await service.snapshot(workflowId, signal, { kind, number });
@@ -179,14 +185,14 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
   useEffect(() => {
     if (!historyOpen) return;
     const controller = new AbortController();
-    void service.history(workflowId, controller.signal).then(items => {
+    void service.history(historyRunId, controller.signal).then(items => {
       if (!controller.signal.aborted) {
         setHistory(items);
         setHistoryError('');
       }
     }).catch(() => { if (!controller.signal.aborted) setHistoryError('审核历史暂时不可用。'); });
     return () => controller.abort();
-  }, [historyOpen, historyRevision, workflowId]);
+  }, [historyOpen, historyRevision, historyRunId]);
 
   async function runAction(label: string, fingerprint: string, execute: (key: string, signal: AbortSignal) => Promise<void | string>) {
     if (actionController.current) return;
@@ -204,7 +210,7 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
         setSelected('');
         setFeedback('');
         setRejecting(false);
-        setPlanOpen(false);
+        setPlanTarget(undefined);
         setHistoryRevision(value => value + 1);
         onUpdated(nextId || undefined);
       }
@@ -249,9 +255,8 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
   const articleVersion = article?.article_version ?? run.article_version;
   const canForkTopic = kind === 'topics' && !!number && !topicReview;
   const canForkArticle = kind === 'article' && !!node.article_id && !articleReview;
-  const canPlan = kind === 'article' && node.status === 'approved' && !!node.article_id;
-  const planArticleId = canPlan ? node.article_id : kind === 'images' && parent?.status === 'approved' && !active
-    ? parent.article_id : undefined;
+  const planOption = kind === 'article' ? node : kind === 'images' && !active ? parent : undefined;
+  const planSource = [planOption, parent].filter(canPlanImages).find(item => item.article_id === planTarget);
   const canCompare = kind === 'article' && parent?.kind === 'article' && !!parent.number;
   const title = run.topic_direction ?? run.request?.topic_direction ?? '图文工作流';
   const canCancel = node.active && (active || topicReview || articleReview || run.status === 'partial_failed' || run.status === 'failed');
@@ -259,6 +264,22 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
   const canRetryVisuals = kind === 'images' && run.status === 'failed' && run.failed_node === 'extract_visuals';
   const selectedIsCurrent = topics.some(topic => topic.id === selected);
   const hasReview = (topicReview && Boolean(topicRound)) || (articleReview && Boolean(articleVersion && article));
+  const nodeHistory = historyNode.kind === 'article' && historyNode.number
+    ? history?.filter(item => item.stage === 'article_review' && item.data?.article_version === historyNode.number)
+    : history;
+
+  function comparisonColumn(draft: Article, source?: CanvasNode) {
+    const version = 'V' + (draft.display_version ?? draft.article_version);
+    return <section>
+      <div className="content-node-toolbar">
+        <h3>{version}</h3>
+        {canPlanImages(source) && <button type="button" className="btn-quiet"
+          aria-expanded={planTarget === source.article_id} disabled={Boolean(busy) || rejecting}
+          onClick={() => setPlanTarget(source.article_id)}>为 {version} 新建配图方案</button>}
+      </div>
+      <ArticleBody text={draft.content} />
+    </section>;
+  }
 
   return (
     <div className="detail-grid">
@@ -266,7 +287,7 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
         <header className="section-heading">
           <div className="content-node-head">
             <h2>{stream ? '正在生成文章' : kind === 'topics' ? '候选选题' : articleReview ? '文章草稿'
-              : kind === 'article' && article ? (canPlan ? '已通过的文章' : '文章版本') : node.title}</h2>
+              : kind === 'article' && article ? (node.status === 'approved' ? '已通过的文章' : '文章版本') : node.title}</h2>
             {kind === 'topics' && number && <span className="version-tag">第 {number} 轮</span>}
             {article && !stream && <span className="version-tag">V{article.display_version ?? article.article_version}</span>}
           </div>
@@ -277,7 +298,7 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
                 .catch(problem => setError(apiMessage(problem, '无法读取上一版文章。')));
             }}>{comparison ? '关闭版本对照' : '与 V' + parent?.version + ' 对照'}</button>}
           {kind === 'images' && parent?.article_id && <button className="btn-quiet" type="button"
-            onClick={() => onSelect(parent.id)}>查看来源文章</button>}
+            onClick={() => onSelect(parent.id)}>查看来源{parent.title}</button>}
         </header>
         <div className="work-body">
           {stream ? <ArticleBody text={stream.text} /> : kind === 'topics' && number ?
@@ -291,8 +312,8 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
               </label>)}
             </fieldset> : kind === 'article' && article && !active ?
             comparison ? <div className="article-compare">
-              <section><h3>V{comparison.display_version ?? comparison.article_version}</h3><ArticleBody text={comparison.content} /></section>
-              <section><h3>V{article.display_version ?? article.article_version}</h3><ArticleBody text={article.content} /></section>
+              {comparisonColumn(comparison, parent)}
+              {comparisonColumn(article, node)}
             </div> : <ArticleBody text={article.content} /> :
             images.length ? <>
               <div className="image-results">{images.map(item => {
@@ -321,14 +342,15 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
             <textarea rows={3} maxLength={2000} value={feedback} disabled={Boolean(busy)}
               onChange={event => setFeedback(event.target.value)} placeholder="说明希望调整的内容" />
           </label>}
-          {planOpen && planArticleId && <ContentImagePlan workflowId={rootId} defaultCount={imageCount}
+          {planSource && <ContentImagePlan key={planSource.article_id} workflowId={rootId}
+            sourceTitle={planSource.title} defaultCount={imageCount}
             initialSlots={kind === 'images' ? images.filter(item => item.asset_id).map(item => item.asset_id!) : undefined}
-            busy={Boolean(busy)} onClose={() => setPlanOpen(false)} onSave={slots => {
-              void runAction('正在保存配图方案…', 'plan:' + JSON.stringify(slots), (key, signal) =>
-                contentCanvasApi.imagePlan(rootId, planArticleId, slots, key, signal));
+            busy={Boolean(busy)} onClose={() => setPlanTarget(undefined)} onSave={slots => {
+              void runAction('正在保存配图方案…', JSON.stringify({ articleId: planSource.article_id, slots }), (key, signal) =>
+                contentCanvasApi.imagePlan(rootId, planSource.article_id, slots, key, signal));
             }} />}
         </div>
-        {(hasReview || canRetry || canRetryVisuals || canCancel || canForkTopic || canForkArticle || planArticleId) && <footer className="form-actions">
+        {(hasReview || canRetry || canRetryVisuals || canCancel || canForkTopic || canForkArticle || canPlanImages(planOption)) && <footer className="form-actions">
           {canForkTopic && number && <button className="btn-primary" disabled={Boolean(busy)} onClick={() => {
             void runAction('正在新建选题分支…', 'topic:' + number, (key, signal) =>
               contentCanvasApi.forkTopic(rootId, workflowId, number, key, signal));
@@ -341,10 +363,10 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
                 contentCanvasApi.forkArticle(rootId, articleId, feedback.trim(), key, signal));
             }}>提交意见并改写</button>
           </> : <button className="btn-secondary" disabled={Boolean(busy)} onClick={() => {
-            setPlanOpen(false); setRejecting(true);
+            setPlanTarget(undefined); setRejecting(true);
           }}>从此版本续改</button>)}
-          {planArticleId && !planOpen && !rejecting && <button className="btn-primary" disabled={Boolean(busy)}
-            onClick={() => setPlanOpen(true)}>{kind === 'images' ? '基于此方案重配' : '新建配图方案'}</button>}
+          {canPlanImages(planOption) && !planSource && !rejecting && <button className="btn-primary" disabled={Boolean(busy)}
+            onClick={() => setPlanTarget(planOption.article_id)}>{kind === 'images' ? '基于此方案重配' : '新建配图方案'}</button>}
           {canRetryVisuals && <button className="btn-primary" disabled={Boolean(busy)} onClick={() => {
             void runAction('正在重试配图描述…', 'retry-visuals', (key, signal) => service.retryVisuals(workflowId, key, signal));
           }}>重试配图描述</button>}
@@ -365,7 +387,9 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
               if (articleReview && articleVersion) submitReview({ stage: 'article_review', action: 'reject', data: { article_version: articleVersion, feedback: feedback.trim() } });
             }}>提交修改意见</button>
           </> : <>
-            <button className="btn-secondary" disabled={Boolean(busy)} onClick={() => setRejecting(true)}>{topicReview ? '驳回重做' : '驳回重写'}</button>
+            <button className="btn-secondary" disabled={Boolean(busy)} onClick={() => {
+              setPlanTarget(undefined); setRejecting(true);
+            }}>{topicReview ? '驳回重做' : '驳回重写'}</button>
             <button className="btn-primary" disabled={Boolean(busy) || (topicReview && !selectedIsCurrent)} onClick={() => {
               if (topicReview && topicRound) submitReview({ stage: 'topic_review', action: 'approve', data: { topic_round: topicRound, selected_topic_id: selected } });
               if (articleReview && articleVersion) submitReview({ stage: 'article_review', action: 'approve', data: { article_version: articleVersion } });
@@ -385,10 +409,10 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
           </dl>
           {node.feedback && <dl className="reference-list"><div><dt>本次修改意见</dt><dd>{node.feedback}</dd></div></dl>}
           <details className="form-disclosure" onToggle={event => setHistoryOpen(event.currentTarget.open)}>
-            <summary>审核历史</summary>
-            {historyError ? <p role="status">{historyError}</p> : !history ? <p>正在读取…</p> : history.length === 0 ? <p>暂无审核记录</p> :
+            <summary>{historyNode.version ? `V${historyNode.version} 审核历史` : '审核历史'}</summary>
+            {historyError ? <p role="status">{historyError}</p> : !nodeHistory ? <p>正在读取…</p> : nodeHistory.length === 0 ? <p>暂无审核记录</p> :
               <dl className="reference-list">
-                {history.map((item, index) => <Fragment key={item.id ?? index}><div>
+                {nodeHistory.map((item, index) => <Fragment key={item.id ?? index}><div>
                   <dt>{item.stage === 'topic_review' ? '选题' : '文章'} · {item.action === 'approve' ? '通过' : '驳回'}</dt>
                   <dd>{item.data?.feedback || (item.created_at ? formatCreatedAt(item.created_at) : '已提交')}</dd>
                 </div></Fragment>)}
