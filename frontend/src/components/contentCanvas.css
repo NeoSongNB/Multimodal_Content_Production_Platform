@@ -1,21 +1,26 @@
 .content-canvas { margin-bottom: 16px; }
+.canvas-help { margin-top: 3px; font-size: 12px; }
 .canvas-tools { display: flex; align-items: center; gap: 7px; font-size: 12px; }
 .canvas-tools .btn-secondary { min-width: 35px; padding-inline: 6px; }
 .canvas-tools span { min-width: 37px; text-align: center; }
-.canvas-viewport { position: relative; overflow: auto; max-height: 380px; margin: 13px; border: 1px solid #e3e4ef; border-radius: 8px;
+.canvas-viewport { position: relative; overflow: clip; margin: 13px; border: 1px solid #e3e4ef; border-radius: 8px;
+  cursor: grab; touch-action: none; user-select: none;
   background: #fafaff radial-gradient(circle, #d8daec 0.8px, transparent 1.1px) 0 0 / 17px 17px; }
-.canvas-scale { position: relative; min-width: min-content; margin-inline: auto; }
+.canvas-viewport[data-dragging="true"], .canvas-viewport[data-dragging="true"] .canvas-node { cursor: grabbing; }
+.canvas-viewport:focus-visible, .canvas-node:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .canvas-board { position: absolute; inset: 0 auto auto 0; transform-origin: top left; }
 .canvas-edges { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
 .canvas-edge { stroke: #9da8bc; stroke-width: 1.7; stroke-linecap: round; }
 .canvas-edge.is-selected { stroke: #857aeb; stroke-width: 2; }
-.canvas-lane { position: absolute; inset-block: 0; }
+.canvas-lane { position: absolute; inset: 0; pointer-events: none; }
 .canvas-lane h3 { position: absolute; top: 17px; width: 200px; font-size: 13px; color: var(--muted); font-weight: 700; }
-.canvas-node { position: absolute; left: 0; display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: start; gap: 8px;
+.canvas-node { position: absolute; cursor: grab; pointer-events: auto; display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: start; gap: 8px;
   padding: 11px 10px; text-align: left; border: 1px solid #ccd3e1; border-radius: 9px; background: var(--surface);
   transition: border-color .14s ease-out, background-color .14s ease-out; }
 .canvas-node:hover { border-color: #8e86eb; background: #fbfaff; }
-.canvas-node[aria-pressed="true"] { border-color: #796deb; box-shadow: inset 0 0 0 1px #796deb; background: #f4f2ff; }
+.canvas-node[aria-pressed="true"] { z-index: 1; border-color: #796deb; box-shadow: inset 0 0 0 1px #796deb; background: #f4f2ff; }
+.canvas-node:focus-visible { z-index: 2; }
+.canvas-node[data-dragging="true"] { z-index: 3; }
 .canvas-node-icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; background: #eeeffa; color: var(--accent); }
 .canvas-node-icon svg { width: 17px; height: 17px; }
 .canvas-node-copy { min-width: 0; display: grid; gap: 4px; }
