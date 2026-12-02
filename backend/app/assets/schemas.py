@@ -60,6 +60,7 @@ class AssetView(BaseModel):
     status: str
     created_at: datetime
     deleted_at: datetime | None
+    source_clip_id: UUID | None = None
 
 
 class RelationView(BaseModel):

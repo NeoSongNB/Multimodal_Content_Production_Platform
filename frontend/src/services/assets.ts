@@ -15,6 +15,7 @@ export interface Asset {
   description: string;
   tags: string[];
   folder_id: string | null;
+  source_clip_id?: string | null;
   status: 'active' | 'trashed';
   created_at: string;
 }

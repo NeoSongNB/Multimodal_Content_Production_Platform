@@ -51,12 +51,23 @@ def tag_match(assets, tag):
     return select(1).select_from(values).where(values.c.value == tag).exists()
 
 
-async def page_of(assets, query, page, page_size):
+async def page_of(assets, query, page, page_size, *, include_clip_source=False):
     total = await assets.db.scalar(select(func.count()).select_from(query.subquery()))
     rows = await assets.db.scalars(
         query.order_by(Asset.created_at.desc(), Asset.id.desc()).offset((page - 1) * page_size).limit(page_size)
     )
-    return AssetList(items=[AssetView.model_validate(row) for row in rows], total=total, page=page, page_size=page_size)
+    items = [AssetView.model_validate(row) for row in rows]
+    if include_clip_source and items:
+        relations = await assets.db.execute(select(AssetRelation.asset_id, AssetRelation.related_id).where(
+            AssetRelation.owner_id == assets.owner,
+            AssetRelation.asset_id.in_([item.id for item in items]),
+            AssetRelation.related_type == "clip",
+            AssetRelation.relation_type == "derived_from",
+        ))
+        clips = dict(relations.all())
+        for item in items:
+            item.source_clip_id = clips.get(item.id)
+    return AssetList(items=items, total=total, page=page, page_size=page_size)
 
 
 @router.get("/assets", response_model=AssetList)
@@ -67,7 +78,7 @@ async def list_assets(
     category: Category | None = None,
     tags: Annotated[list[str] | None, Query(max_length=20)] = None, folder_id: UUID | None = None,
     root_only: bool = False, source_type: Annotated[str | None, Query(max_length=24)] = None,
-    source_id: UUID | None = None,
+    source_id: UUID | None = None, include_subfolders: bool = False, include_clip_source: bool = False,
 ):
     query = select(Asset).where(Asset.owner_id == assets.owner, Asset.status == "active")
     if keyword.strip():
@@ -84,7 +95,14 @@ async def list_assets(
         query = query.where(Asset.category == category)
     if folder_id:
         await assets.folder(folder_id)
-        query = query.where(Asset.folder_id == folder_id)
+        if include_subfolders:
+            tree = select(AssetFolder.id).where(AssetFolder.id == folder_id).cte(recursive=True)
+            tree = tree.union(select(AssetFolder.id).join(tree, AssetFolder.parent_id == tree.c.id).where(
+                AssetFolder.owner_id == assets.owner,
+            ))
+            query = query.where(Asset.folder_id.in_(select(tree.c.id)))
+        else:
+            query = query.where(Asset.folder_id == folder_id)
     elif root_only:
         query = query.where(Asset.folder_id.is_(None))
     for tag in tags or ():
@@ -96,7 +114,7 @@ async def list_assets(
         if source_id:
             source = source.where(AssetRelation.related_id == source_id)
         query = query.where(source.exists())
-    return await page_of(assets, query, page, page_size)
+    return await page_of(assets, query, page, page_size, include_clip_source=include_clip_source)
 
 
 @router.get("/asset-articles")

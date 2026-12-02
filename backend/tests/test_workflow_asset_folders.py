@@ -74,6 +74,10 @@ async def test_video_saves_share_original_source_folder_and_separate_same_name_t
     assert later.status_code == 200 and later.json()["folder_id"] == folder
     results = await client.get("/api/v1/assets", headers=headers, params={"folder_id": folder})
     assert results.json()["total"] == 3
+    references = await client.get("/api/v1/assets", headers=headers, params={
+        "folder_id": folder, "include_clip_source": True,
+    })
+    assert {item["source_clip_id"] for item in references.json()["items"]} == set(map(str, clip_ids[:3]))
 
 
 @pytest.mark.asyncio
@@ -108,3 +112,40 @@ async def test_article_cover_and_illustration_share_selected_topic_folder(env):
     assert {(item["id"], item["category"]) for item in results.json()["items"]} == {
         (assets[0], "cover"), (assets[1], "illustration"),
     }
+
+@pytest.mark.asyncio
+async def test_reference_folder_listing_includes_owned_descendants(env):
+    client, sessions, _ = env
+    headers, _ = await account(client, sessions, "reference-folders")
+    other, _ = await account(client, sessions, "reference-folders-other")
+
+    async def create_folder(name, parent_id=None):
+        result = await client.post("/api/v1/folders", headers=headers, json={"name": name, "parent_id": parent_id})
+        assert result.status_code == 201
+        return result.json()["id"]
+
+    parent = await create_folder("课程")
+    child = await create_folder("例图", parent)
+    outside = await create_folder("其他")
+    files = {}
+    for folder_id, title in [(parent, "封面"), (child, "细节"), (outside, "无关")]:
+        prepared = await start_upload(client, headers, {
+            "filename": title + ".png", "mime_type": "image/png", "size_bytes": len(PNG),
+            "media_type": "image", "title": title, "folder_id": folder_id,
+        })
+        assert prepared.status_code == 200
+        signed = prepared.json()
+        assert (await put(client, signed, PNG)).status_code == 204
+        asset = await finish(client, headers, signed)
+        assert asset.status_code == 200
+        files[title] = asset.json()["id"]
+
+    direct = await client.get("/api/v1/assets", headers=headers, params={"folder_id": parent})
+    assert [item["id"] for item in direct.json()["items"]] == [files["封面"]]
+    filters = {"folder_id": parent, "include_subfolders": True, "include_clip_source": True}
+    recursive = await client.get("/api/v1/assets", headers=headers, params=filters)
+    assert {item["id"] for item in recursive.json()["items"]} == {files["封面"], files["细节"]}
+    filtered = await client.get("/api/v1/assets", headers=headers, params={**filters, "keyword": "细节"})
+    assert [item["id"] for item in filtered.json()["items"]] == [files["细节"]]
+    denied = await client.get("/api/v1/assets", headers=other, params=filters)
+    assert denied.status_code == 404
