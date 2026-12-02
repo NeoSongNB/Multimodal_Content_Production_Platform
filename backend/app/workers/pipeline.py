@@ -12,6 +12,7 @@ from app.services.analyzer import ClipAnalysisError, ClipAnalyzer
 from app.services.supplemental_clips import supplemental_clips
 from app.services.task_progress import update_task_progress
 from app.services.transcriber import TranscriptionError, get_transcriber
+from app.workers.multimodal import run_multimodal_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,17 @@ async def run_video_pipeline(task_id: str):
         task = await db.scalar(visible_task)
         if task is None:
             return
+        video_input_id = task.video_input_id
+    if video_input_id:
+        await run_multimodal_pipeline(task_uuid)
+        return
 
+    async with async_session() as db:
+        task = await db.scalar(visible_task)
+        if task is None:
+            return
+        attempt = task.attempt_count
+        visible_task = visible_task.where(Task.attempt_count == attempt)
         failure = "语音转录失败，请检查音频与 ASR 配置"
         try:
             transcript = task.transcript_json
@@ -87,7 +98,7 @@ async def run_video_pipeline(task_id: str):
                 for index, plan in enumerate(plans)
             ]
             extra_clips = supplemental_clips(task, candidates)
-            if not candidates and not extra_clips:
+            if not candidates:
                 failure = "语音转录已完成，未生成可用的片段。"
                 raise ValueError(failure)
             db.add_all([*candidates, *extra_clips])

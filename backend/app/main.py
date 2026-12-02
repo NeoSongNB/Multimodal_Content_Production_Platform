@@ -14,6 +14,7 @@ from app.assets.local_api import router as local_assets_router
 from app.assets.search import search_index_loop
 from app.assets.service import cleanup_loop
 from app.api.upload import router as upload_router
+from app.api.video_inputs import router as video_input_router
 from app.api.tasks import router as tasks_router
 from app.api.clips import router as clips_router
 from app.api.export import router as export_router
@@ -39,6 +40,7 @@ app.include_router(assets_router)
 app.include_router(content_router)
 app.include_router(local_assets_router)
 app.include_router(upload_router)
+app.include_router(video_input_router)
 app.include_router(tasks_router)
 app.include_router(clips_router)
 app.include_router(export_router)

@@ -1,7 +1,7 @@
 # 项目A：AI 多模态视频处理与素材管理平台
 
 > [!NOTE]
-> 本页记录项目设计与分阶段实施过程。当前代码的功能、配置与运行入口以 [README](../README.md) 为准。
+> 本页记录项目设计与分阶段实施过程。视频链路的当前契约见 [多模态增量改造](#2026-12-02-视频多模态增量改造)，运行入口见 [README](../README.md)。
 
 **后端架构设计与 API 契约**
 
@@ -1966,3 +1966,24 @@ Project 6 的数据与代理上传接口留在原项目。详细审查见 [1. Pr
 3.  **素材中心**：借鉴 Project 6 的素材管理与 TOS，落地项目 A 自己的元数据、来源、权限及恢复；后续 RAG 独立接入。
 
 后端先按本文件确定模块、数据模型和 API 契约；前端后续只需要围绕这些接口设计页面和交互，不再反过来影响后端业务边界。
+
+---
+
+## 2026-12-02 视频多模态增量改造
+
+下表为本次改造使用的实际路由前缀和契约，优先于下文早期视频接口草案。阶段、样本、验证状态见 [视频裁切链路](video-workflow.md)。
+
+| 方法和路由 | 内容 |
+| --- | --- |
+| `POST /api/v1/uploads/audio` | 既有 MP3 上传，返回 `upload_id`。 |
+| `POST /api/v1/uploads/video-inputs` | 创建私有会话并返回有效期与限制。提交模式、视频名、原始时长、所选范围及预期帧数。 |
+| `POST /api/v1/uploads/video-inputs/{input_id}/frames` | multipart 帧和清单，使用批次键重发。 |
+| `POST /api/v1/uploads/video-inputs/{input_id}/complete` | 提交最终帧键和可选音频 ID，校验完整性并确认覆盖。 |
+| `POST /api/v1/video-tasks` | 接受 `video_input_id` 和模式，继续接受旧 `audio_upload_id` 请求。 |
+| `GET /api/v1/video-tasks/{task_id}` | 追加模式、分支状态、覆盖、降级和提示。 |
+| `GET /api/v1/video-tasks/{task_id}/context` | 所有者分页查看融合证据。 |
+| `GET /api/v1/video-tasks/{task_id}/frames/{frame_id}` | 授权关键帧预览。 |
+| `GET /api/v1/video-tasks/{task_id}/events` | 保持已有事件名称并附加分支状态。 |
+| `POST /api/v1/video-tasks/{task_id}/retry` | 失败任务补跑，复用已确认的阶段。 |
+
+分析输入、帧元数据和阶段证据独立存储。视觉任务可以没有音频文件，Clip 保留 evidence IDs 和 modalities。上传、预览、任务及后续归档沿用现有用户隔离。双分支使用独立数据库会话，任务进度由一个汇总入口写入。

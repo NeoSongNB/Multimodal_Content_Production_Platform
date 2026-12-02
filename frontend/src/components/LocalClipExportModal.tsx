@@ -11,7 +11,7 @@ interface LocalClipExportModalProps {
   exportMessage: string;
   progress: LocalClipExportProgress | null;
   onClose: () => void;
-  onConfirm: (file: File, downloadCopy: boolean) => Promise<void>;
+  onConfirm: (file: File, downloadCopy: boolean, archive: boolean) => Promise<void>;
   onCancelExport: () => void;
 }
 
@@ -28,6 +28,7 @@ export default function LocalClipExportModal({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [downloadCopy, setDownloadCopy] = useState(false);
+  const [archive, setArchive] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const selectionResult = useMemo(() => {
@@ -51,7 +52,7 @@ export default function LocalClipExportModal({
     handleSelect(event.dataTransfer.files?.[0] ?? null);
   };
 
-  const canStart = !!selectedFile && selectionResult?.isVideoLike;
+  const canStart = !!selectedFile && selectionResult?.isVideoLike && (archive || downloadCopy);
 
   return (
     <div
@@ -64,9 +65,9 @@ export default function LocalClipExportModal({
         onClick={(event) => event.stopPropagation()}
         onKeyDown={event => { if (event.key === 'Escape' && !exporting) onClose(); }}
       >
-        <h3 id="clip-export-heading" className="text-lg font-bold mb-1">裁切并保存到素材中心</h3>
+        <h3 id="clip-export-heading" className="text-lg font-bold mb-1">裁切所选片段</h3>
         <p className="text-sm text-slate-600 mb-4">
-          选择本任务的原视频。浏览器会裁切 {clipCount} 段，成品自动保存到素材中心。
+          选择本任务的原视频。在浏览器裁切 {clipCount} 段后，可下载、归档或同时执行。
         </p>
 
         <div
@@ -143,10 +144,14 @@ export default function LocalClipExportModal({
           )}
         </div>
 
+        <label className="flex items-center gap-2 mb-2 text-sm text-slate-700">
+          <input type="checkbox" checked={archive} disabled={exporting} onChange={event => setArchive(event.target.checked)} />
+          保存到素材中心
+        </label>
         <label className="flex items-center gap-2 mb-4 text-sm text-slate-700">
           <input type="checkbox" checked={downloadCopy} disabled={exporting}
             onChange={event => setDownloadCopy(event.target.checked)} />
-          同时下载到本机
+          下载到本机
         </label>
 
         {progress && (
@@ -156,7 +161,7 @@ export default function LocalClipExportModal({
               {progress.stage === 'clipping'
                 ? `阶段：本地切片 · ${progress.currentClip}/${progress.totalClips}`
                 : progress.stage === 'done'
-                  ? '阶段：准备归档'
+                  ? '阶段：成品已就绪'
                   : progress.stage === 'reading'
                     ? '阶段：读取视频'
                     : '阶段：加载引擎'}
@@ -194,11 +199,11 @@ export default function LocalClipExportModal({
             disabled={!canStart || exporting}
             onClick={async () => {
               if (!selectedFile) return;
-              await onConfirm(selectedFile, downloadCopy);
+              await onConfirm(selectedFile, downloadCopy, archive);
             }}
             className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-600 text-white rounded-lg text-sm font-medium transition-colors"
           >
-            {exporting ? '切片中...' : '裁切并归档'}
+            {exporting ? '切片中...' : '开始裁切'}
           </button>
         </div>
       </div>

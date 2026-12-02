@@ -40,6 +40,9 @@ class ClipResponse(BaseModel):
     tags: list[str] = Field(default_factory=list)
     is_selected: bool = False
     is_supplemental: bool = False
+    evidence_ids: list[str] = Field(default_factory=list)
+    modalities: list[str] = Field(default_factory=list)
+    recommendation_reason: str | None = None
     file_key: str | None = None
     download_url: str | None = None
 
@@ -62,6 +65,12 @@ class TaskResponse(BaseModel):
     updated_at: datetime
     clips: list[ClipResponse] = Field(default_factory=list)
     skipped_supplemental_count: int = 0
+    analysis_mode: str = "audio_only"
+    branch_status: dict = Field(default_factory=dict)
+    coverage: dict | None = None
+    degraded: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    analysis_metrics: dict = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
 

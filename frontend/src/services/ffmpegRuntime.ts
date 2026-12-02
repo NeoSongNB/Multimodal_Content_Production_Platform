@@ -94,15 +94,17 @@ async function createBlobUrlWithValidation(
   return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
 }
 
-async function resolveDefaultCoreUrls(): Promise<FFmpegCoreUrls> {
+export async function resolveDefaultCoreUrls(): Promise<FFmpegCoreUrls> {
   let lastError: unknown;
 
   for (const candidate of await getCoreCandidates()) {
+    let coreURL: string | undefined;
     try {
-      const coreURL = await createBlobUrlWithValidation(candidate.scriptUrl, 'text/javascript');
+      coreURL = await createBlobUrlWithValidation(candidate.scriptUrl, 'text/javascript');
       const wasmURL = await createBlobUrlWithValidation(candidate.wasmUrl, 'application/wasm');
       return { coreURL, wasmURL };
     } catch (error) {
+      if (coreURL) URL.revokeObjectURL(coreURL);
       lastError = error;
       console.warn(`[FFmpegRuntime] Failed to load ${candidate.label}.`, error);
     }

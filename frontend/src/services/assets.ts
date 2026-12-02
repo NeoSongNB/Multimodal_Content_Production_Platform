@@ -88,6 +88,8 @@ export interface UploadJob {
   key: string;
   clipId?: string;
   title?: string;
+  description?: string;
+  tags?: string[];
   folderId?: string;
   mime?: string;
   uploadId?: string;
@@ -112,6 +114,8 @@ export async function archiveFile(job: UploadJob, update: (status: string) => vo
       source_clip_id: job.clipId,
       category: job.clipId ? 'video_clip' : 'upload',
       title: job.title ?? '',
+      description: job.description,
+      tags: job.tags,
       folder_id: job.folderId,
     }, { headers: { 'Idempotency-Key': job.key } });
     job.uploadId = data.upload_id;

@@ -14,6 +14,7 @@ import logging
 from sqlalchemy import select
 
 from app.api.upload import cleanup_expired_uploads
+from app.api.video_inputs import cleanup_video_inputs
 from app.config import settings
 from app.db import async_session
 from app.models.database import Task, TaskStatus
@@ -28,10 +29,11 @@ _claim_lock: asyncio.Lock | None = None
 
 async def _clean_uploads_loop(stop_event: asyncio.Event):
     while not stop_event.is_set():
-        try:
-            await cleanup_expired_uploads()
-        except Exception:
-            logger.exception("Expired audio cleanup failed")
+        for cleanup in (cleanup_video_inputs, cleanup_expired_uploads):
+            try:
+                await cleanup()
+            except Exception:
+                logger.exception("Temporary upload cleanup failed: %s", cleanup.__name__)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=300)
         except TimeoutError:
@@ -144,9 +146,13 @@ async def _reset_interrupted_tasks() -> None:
         result = await db.execute(select(Task).where(Task.status.in_(in_progress_statuses), Task.deleted_at.is_(None), Task.owner_id.is_not(None)))
         tasks = result.scalars().all()
         for task in tasks:
-            if settings.uses_standard_asr and not task.transcript_json and task.status in (
-                TaskStatus.transcribing.value, TaskStatus.analyzing.value, TaskStatus.saving_results.value,
-            ):
+            interrupted_asr = (
+                (task.branch_status or {}).get("asr", {}).get("status") == "running"
+                if getattr(task, "video_input_id", None) else not task.transcript_json and task.status in (
+                    TaskStatus.transcribing.value, TaskStatus.analyzing.value, TaskStatus.saving_results.value,
+                )
+            )
+            if settings.uses_standard_asr and interrupted_asr:
                 task.status = TaskStatus.failed.value
                 task.error_message = "任务因服务重启中断，请确认后手动重试"
                 task.progress_message = task.error_message

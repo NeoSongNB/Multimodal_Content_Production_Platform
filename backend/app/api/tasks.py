@@ -7,16 +7,17 @@ from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
 from app.api.auth import current_owner
 from app.api.upload import owned_upload, utcnow
+from app.api.video_inputs import AnalysisMode, owned_input, private_frame_response
 from app.assets.models import Asset, AssetRelation
 from app.db import async_session, get_db
-from app.models.database import AudioUpload, Clip, Task
+from app.models.database import AudioUpload, Clip, Task, VideoAnalysisInput, VideoFrame
 from app.models.schemas import ClipResponse, TaskListItem, TaskResponse
 from app.services.supplemental_clips import is_cuttable_clip, supplemental_clips, supplemental_ranges
 
@@ -28,9 +29,11 @@ STATUS_ALIASES = {"downloading": "processing", "uploading": "saving_results", "d
 
 class VideoTaskCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    audio_upload_id: UUID
-    video_filename: str = Field(min_length=1, max_length=500)
-    video_duration: float = Field(gt=0, allow_inf_nan=False)
+    audio_upload_id: UUID | None = None
+    video_input_id: UUID | None = None
+    analysis_mode: AnalysisMode | None = None
+    video_filename: str | None = Field(default=None, min_length=1, max_length=500)
+    video_duration: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     video_start_offset: float = Field(default=0, allow_inf_nan=False)
 
 
@@ -60,7 +63,11 @@ def public_status(status: str) -> str:
 def task_detail(task):
     response = TaskResponse.model_validate(task)
     response.status = public_status(response.status)
-    if response.status == "completed":
+    context = task.video_context or {}
+    response.coverage = context.get("coverage")
+    response.warnings = context.get("warnings", [])
+    response.degraded = context.get("degraded", False)
+    if response.status == "completed" and task.analysis_mode == "audio_only":
         candidates = [clip for clip in task.clips if not clip.is_supplemental]
         response.skipped_supplemental_count = sum(not text for _, _, text in supplemental_ranges(task, candidates))
     response.clips = [clip for clip in response.clips if is_cuttable_clip(clip)]
@@ -76,13 +83,55 @@ def task_created(task):
 
 @router.post("", status_code=201)
 async def create_task(data: VideoTaskCreate, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    if data.video_input_id:
+        if data.audio_upload_id or data.video_filename or data.video_duration or data.video_start_offset:
+            raise HTTPException(422, "视频输入会话已指定源视频与分析范围")
+        video_input = await owned_input(db, data.video_input_id, owner, lock=True)
+        if data.analysis_mode and data.analysis_mode != video_input.mode:
+            raise HTTPException(422, "任务模式与输入会话不一致")
+        existing = await db.scalar(select(Task).where(Task.video_input_id == video_input.id))
+        if existing is not None:
+            if existing.deleted_at is not None:
+                raise HTTPException(409, "会话已用于已删除的任务")
+            return task_created(existing)
+        if video_input.status != "ready" or video_input.expires_at <= utcnow():
+            raise HTTPException(409, "视频输入尚未确认或已过期")
+        upload = None
+        if video_input.audio_upload_id:
+            upload = await owned_upload(db, video_input.audio_upload_id, owner, lock=True)
+            if not Path(upload.storage_path).is_file():
+                raise HTTPException(409, "音频不可用，请重新上传")
+        task = Task(
+            owner_id=owner, video_input_id=video_input.id, analysis_mode=video_input.mode,
+            audio_upload_id=video_input.audio_upload_id, source_path=upload.storage_path if upload else None,
+            video_filename=video_input.video_filename, video_duration=video_input.range_duration_ms / 1000,
+            video_start_offset=0,  # New clip times use the original video's playback clock.
+            branch_status={
+                "asr": {"status": "pending"} if upload else {
+                    "status": "no_evidence" if video_input.audio_state == "no_audio_track" else "skipped",
+                    "reason": video_input.audio_state,
+                },
+                "visual": {"status": "pending"},
+            },
+            video_context={"schema_version": 1, "coverage": video_input.coverage, "timeline_segments": []},
+        )
+        db.add(task)
+        await db.commit()
+        return task_created(task)
+
+    if not data.audio_upload_id or not data.video_filename or not data.video_duration or data.analysis_mode not in (None, "audio_only"):
+        raise HTTPException(422, "仅语音模式需要音频 ID、视频名和时长")
     upload = await owned_upload(db, data.audio_upload_id, owner, lock=True)
     existing = await db.scalar(
         select(Task).where(Task.audio_upload_id == upload.id, Task.deleted_at.is_(None))
     )
-    supplied = data.model_dump(exclude={"audio_upload_id"})
+    supplied = data.model_dump(include={"video_filename", "video_duration", "video_start_offset"})
+    if existing is None and await db.scalar(select(VideoAnalysisInput.id).where(
+        VideoAnalysisInput.audio_upload_id == upload.id, VideoAnalysisInput.status == "ready",
+    )):
+        raise HTTPException(409, "音频已预留给视频分析会话")
     if existing is not None:
-        if any(getattr(existing, field) != value for field, value in supplied.items()):
+        if existing.video_input_id or any(getattr(existing, field) != value for field, value in supplied.items()):
             raise HTTPException(409, "音频已关联任务，请重新上传以创建新任务")
         return task_created(existing)
     if upload.expires_at <= utcnow() or not Path(upload.storage_path).is_file():
@@ -140,6 +189,49 @@ async def clip_assets(task_id: UUID, owner: UUID = Depends(current_owner), db=De
     return latest
 
 
+@router.get("/{task_id}/context")
+async def get_context(
+    task_id: UUID, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    clip_id: UUID | None = None, owner: UUID = Depends(current_owner), db=Depends(get_db),
+):
+    task = await owned_task(db, task_id, owner)
+    context = task.video_context or {}
+    segments = context.get("timeline_segments", [])
+    if clip_id is not None:
+        clip = await db.scalar(select(Clip).where(Clip.id == clip_id, Clip.task_id == task_id))
+        if clip is None:
+            raise HTTPException(404, "片段不存在")
+        cited = set(clip.evidence_ids)
+        related_segments = []
+        for segment in segments:
+            speech = [item for item in segment["transcript"] if item["id"] in cited]
+            visual = [item for item in segment["visual_evidence"] if item["id"] in cited]
+            if speech or visual:
+                related_segments.append({**segment, "transcript": speech, "visual_evidence": visual})
+        segments = related_segments
+    offset = (page - 1) * page_size
+    return {
+        "schema_version": context.get("schema_version"), "task_id": task.id,
+        "items": segments[offset:offset + page_size], "page": page, "page_size": page_size, "total": len(segments),
+        "coverage": context.get("coverage"), "branch_status": task.branch_status,
+        "warnings": context.get("warnings", []), "degraded": context.get("degraded", False),
+        "metrics": task.analysis_metrics,
+    }
+
+
+@router.get("/{task_id}/frames/{frame_id}", response_class=FileResponse, responses={
+    200: {"content": {"image/jpeg": {}, "image/png": {}}},
+})
+async def get_frame(task_id: UUID, frame_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
+    task = await owned_task(db, task_id, owner)
+    frame = await db.scalar(select(VideoFrame).where(
+        VideoFrame.id == frame_id, VideoFrame.input_id == task.video_input_id,
+    ))
+    if frame is None:
+        raise HTTPException(404, "关键帧不存在")
+    return private_frame_response(frame)
+
+
 @router.get("/{task_id}/transcript")
 async def get_transcript(task_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     task = await owned_task(db, task_id, owner)
@@ -151,6 +243,8 @@ async def ensure_supplemental_clips(task_id: UUID, owner: UUID = Depends(current
     task = await owned_task(db, task_id, owner, lock=True, clips=True)
     if public_status(task.status) != "completed":
         raise HTTPException(409, "任务尚未完成")
+    if task.video_input_id:
+        return []
     existing = [clip for clip in task.clips if clip.is_supplemental]
     if existing:
         return [clip for clip in existing if is_cuttable_clip(clip)]
@@ -176,7 +270,11 @@ async def retry_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Dep
     task = await owned_task(db, task_id, owner, lock=True, clips=True)
     if public_status(task.status) != "failed":
         raise HTTPException(409, "只能重试失败的任务")
-    if not task.transcript_json:
+    if task.video_input_id:
+        video_input = await db.get(VideoAnalysisInput, task.video_input_id)
+        if video_input is None or video_input.status != "ready":
+            raise HTTPException(409, "分析输入不可用，请重新创建任务")
+    elif not task.transcript_json:
         upload = await db.get(AudioUpload, task.audio_upload_id) if task.audio_upload_id else None
         if upload is None or not Path(upload.storage_path).is_file():
             raise HTTPException(409, "音频不可用，请重新上传并创建任务")
@@ -216,6 +314,8 @@ async def task_progress_sse(task_id: UUID, request: Request, owner: UUID = Depen
                 snapshot = {
                     "task_id": str(task.id), "status": status, "progress": task.progress,
                     "message": task.progress_message, "queue_position": queue_position,
+                    "branch_status": task.branch_status,
+                    "degraded": (task.video_context or {}).get("degraded", False),
                     "updated_at": task.updated_at.replace(tzinfo=timezone.utc).isoformat(),
                 }
             if snapshot != previous:

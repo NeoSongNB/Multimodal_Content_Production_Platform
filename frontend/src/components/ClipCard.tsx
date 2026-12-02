@@ -115,7 +115,9 @@ export default function ClipCard({
             <div className="text-sm font-medium text-emerald-700">{clip.clip_type}</div>
           </div>
           {!clip.is_supplemental && <div className="flex-1 bg-slate-50 rounded-lg p-3 border border-slate-200">
-            <div className="text-xs text-slate-600 mb-1">爆款指数 (1-10)</div>
+            <div className="text-xs text-slate-600 mb-1">
+              {clip.modalities?.length ? '推荐评分（0–10）' : '爆款指数 (1-10)'}
+            </div>
             <div className="flex items-center gap-1">
               <span className="text-sm font-bold text-amber-700 mr-1">{clip.virality_score}</span>
               <div className="flex gap-0.5">
@@ -134,6 +136,10 @@ export default function ClipCard({
           <p className="text-sm text-slate-700 leading-relaxed">
             {clip.summary}
           </p>
+          {clip.recommendation_reason && <p className="muted">{clip.recommendation_reason}</p>}
+          {Boolean(clip.modalities?.length) && <p className="muted">
+            {clip.modalities?.map(modality => ({ asr: '语音', ocr: '画面文字', vlm: '视觉理解' })[modality]).join(' · ')}
+          </p>}
         </div>
 
         {/* 操作区 */}

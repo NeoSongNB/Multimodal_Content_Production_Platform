@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from app.api.auth import current_owner
 from app.config import settings
 from app.db import async_session, get_db
-from app.models.database import AudioUpload, Task
+from app.models.database import AudioUpload, Task, VideoAnalysisInput
 
 router = APIRouter(prefix="/api/v1/uploads", tags=["uploads"])
 logger = logging.getLogger(__name__)
@@ -39,7 +39,9 @@ async def owned_upload(db, upload_id: UUID, owner: UUID, lock: bool = False):
 
 
 def is_referenced():
-    return exists().where(Task.audio_upload_id == AudioUpload.id, Task.deleted_at.is_(None))
+    return exists().where(Task.audio_upload_id == AudioUpload.id, Task.deleted_at.is_(None)) | exists().where(
+        VideoAnalysisInput.audio_upload_id == AudioUpload.id, VideoAnalysisInput.status == "ready",
+    )
 
 
 def unlink_audio(path: str):
@@ -106,7 +108,7 @@ async def get_upload(upload_id: UUID, owner: UUID = Depends(current_owner), db=D
 @router.delete("/{upload_id}", status_code=204)
 async def delete_upload(upload_id: UUID, owner: UUID = Depends(current_owner), db=Depends(get_db)):
     upload = await owned_upload(db, upload_id, owner, lock=True)
-    if await db.scalar(select(exists().where(Task.audio_upload_id == upload.id, Task.deleted_at.is_(None)))):
+    if await db.scalar(select(is_referenced()).select_from(AudioUpload).where(AudioUpload.id == upload.id)):
         raise HTTPException(409, "音频已关联任务")
     await db.delete(upload)
     await db.commit()

@@ -148,3 +148,11 @@ npm run dev
 | [任务调度器](backend/app/services/task_runner.py) | PostgreSQL 轮询、并发领取和中断恢复 |
 | [项目概览](docs/overview.md) · [后端架构](docs/architecture.md) · [前端设计](docs/frontend-design.md) | 整体设计、页面、接口与模块边界 |
 | [视频裁切](docs/video-workflow.md) · [图文工作清单](docs/content-workflow.md) · [素材中心](docs/asset-center.md) | 三条链路的接入方案与验收 |
+
+## 多模态视频裁切
+
+视频任务默认分析语音与画面，可切换为仅语音或仅画面。浏览器用 WORKERFS 读取本地源视频，上传所选范围的 MP3 和 JPEG 关键帧。PostgreSQL Worker 并行处理 ASR 与 OCR/VLM，根据源时间轴证据推荐片段。原视频继续用于浏览器裁切，成品可下载为 MP4 或 ZIP，也可保存到素材中心。
+
+视频模型设置可用环境变量，或填入 `backend/.env.video.local`。变量见 [配置示例](backend/.env.example)。使用 `VIDEO_VLM_PROVIDER=ark` 时，为 `VIDEO_VLM_MODEL` 填入已开通图片理解的模型或接入点 ID。VLM 优先使用 `VIDEO_VLM_API_KEY`，也可沿用已有方舟密钥。OCR 默认调用 Tesseract，需要安装所配置语言的数据文件。纯离线联调用 `VIDEO_VLM_PROVIDER=mock`、`VIDEO_OCR_PROVIDER=mock` 和 `VIDEO_RECOMMEND_PROVIDER=mock`。如需用空语音模拟纯音乐，再启用 `VIDEO_ASR_MOCK=true`。
+
+升级时在 `backend` 执行 `uv run python -m alembic upgrade head`。实际 API 契约和阶段工作清单见 [视频裁切链路](docs/video-workflow.md) 和 [架构文档](docs/architecture.md)。

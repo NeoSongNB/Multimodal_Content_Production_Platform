@@ -37,14 +37,14 @@ export default function UploadPage() {
   return (
     <>
       <Link className="back-link" to="/tasks"><StudioIcon name="back" />视频任务</Link>
-      <header className="page-heading"><div><h1>新建视频任务</h1><p>原视频留在本机，只上传提取出的 MP3 音频。</p></div></header>
+      <header className="page-heading"><div><h1>新建视频任务</h1><p>原视频留在本机。按分析模式上传 MP3 音频、关键帧或两者。</p></div></header>
       <section className="surface editorial-form form-stack">
         <FileUploader disabled={busy} onUploadStart={() => {
           setError(''); setUncertain(undefined); setStatus('extracting'); setProgress(0); setMessage('正在准备本地裁切引擎');
         }} onProgress={(step, percent, label) => {
           setStatus(step); setProgress(percent); setMessage(label);
-        }} onUploadSuccess={(file, uploadId, offset, duration) => {
-          void submit({ video_filename: file.name, audio_upload_id: uploadId, video_start_offset: offset, video_duration: duration });
+        }} onUploadSuccess={payload => {
+          void submit(payload);
         }} onUploadError={label => {
           setError(label); setStatus('idle'); setMessage('');
         }} onUploadCancelled={label => {
@@ -52,11 +52,11 @@ export default function UploadPage() {
         }} />
         {busy && <div className="upload-progress" role="status">
           <strong>{status === 'creating' ? '正在创建任务' : message}</strong>
-          {status !== 'creating' && <progress max={100} value={progress} aria-label={status === 'extracting' ? '音频提取进度' : '音频上传进度'} />}
+          {status !== 'creating' && <progress max={100} value={progress} aria-label={status === 'extracting' ? '本地预处理进度' : '分析输入上传进度'} />}
         </div>}
         {!busy && message && <p className="muted" role="status">{message}</p>}
         {error && <p className="form-error" role="alert">{error}</p>}
-        {uncertain && !busy && <button className="btn-secondary" onClick={() => { void submit(uncertain); }}>用已上传音频重新提交</button>}
+        {uncertain && !busy && <button className="btn-secondary" onClick={() => { void submit(uncertain); }}>用已上传的输入重新提交</button>}
       </section>
     </>
   );

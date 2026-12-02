@@ -6,6 +6,7 @@ import ClipTranscript from '../components/ClipTranscript';
 import LocalClipExportModal from '../components/LocalClipExportModal';
 import StudioIcon from '../components/StudioIcon';
 import VideoStatus from '../components/VideoStatus';
+import VideoEvidencePanel from '../components/VideoEvidencePanel';
 import {
   apiMessage, apiStatus, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
   type TranscriptSegment,
@@ -40,12 +41,15 @@ export default function TaskDetailPage() {
   const [exporting, setExporting] = useState(false);
   const clipExport = useRef<AbortController | null>(null);
   const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [evidenceClipId, setEvidenceClipId] = useState<string>();
   const [transcript, setTranscript] = useState<TranscriptSegment[]>();
   const [transcriptError, setTranscriptError] = useState('');
   const [transcriptReload, setTranscriptReload] = useState(0);
   const active = Boolean(task && !['completed', 'failed'].includes(task.status));
   const ready = task?.status === 'completed';
-  const transcribing = task?.status === 'transcribing';
+  const multimodal = task?.analysis_mode === 'multimodal' || task?.analysis_mode === 'visual_only';
+  const transcribing = task?.status === 'transcribing' && !multimodal;
   const canViewTranscript = Boolean(task && ['analyzing', 'saving_results', 'completed', 'failed'].includes(task.status));
 
   useEffect(() => {
@@ -93,6 +97,7 @@ export default function TaskDetailPage() {
           setQueue(update.queue_position ?? null);
           setTask(current => current && {
             ...current, status: update.status, progress: update.progress, progress_message: update.message,
+            branch_status: update.branch_status ?? current.branch_status,
           });
         }, controller.signal);
         if (!controller.signal.aborted && await refresh()) return;
@@ -148,7 +153,7 @@ export default function TaskDetailPage() {
       const message = apiMessage(problem, '无法重试，请稍后再试。');
       setError(message);
       if (apiStatus(problem) === 409) {
-        setNeedsUpload(message.includes('音频不可用'));
+        setNeedsUpload(message.includes('不可用'));
         void getTask(taskId).then(setTask).catch(() => {});
       }
     } finally {
@@ -217,7 +222,7 @@ export default function TaskDetailPage() {
     }
   }
 
-  async function exportClips(file: File, downloadCopy: boolean) {
+  async function exportClips(file: File, downloadCopy: boolean, archive: boolean) {
     if (!task || !selectedClips.length || clipExport.current || archiving) return;
     const controller = new AbortController();
     clipExport.current = controller;
@@ -226,23 +231,29 @@ export default function TaskDetailPage() {
     try {
       const result = await exportVideoClipsLocally({
         videoFile: file, clips: selectedClips, videoStartOffset: task.video_start_offset,
-        expectedDuration: task.video_duration, signal: controller.signal, onProgress: setExportProgress,
+        expectedDuration: task.coverage ? task.coverage.source_duration_ms / 1000 : task.video_duration,
+        signal: controller.signal, onProgress: setExportProgress,
       });
       const byIndex = new Map(selectedClips.map(clip => [clip.clip_index, clip]));
       const jobs = result.files.map(({ clipIndex, filename, blob }) => {
         const clip = byIndex.get(clipIndex)!;
-        return { file: blob, key: crypto.randomUUID(), filename, clipId: clip.id, title: clip.title };
+        return {
+          file: blob, key: crypto.randomUUID(), filename, clipId: clip.id, title: clip.title,
+          description: clip.summary.slice(0, 2000),
+          tags: clip.tags?.map(tag => tag.trim().slice(0, 40)).filter(Boolean).slice(0, 20),
+        };
       });
-      const replacedClips = new Set(jobs.map(job => job.clipId));
-      setArchives(rows => [
-        ...rows.filter(row => row.failed && !replacedClips.has(row.job.clipId ?? '')),
-        ...jobs.map(job => ({ job, status: '等待上传' })),
-      ]);
+      if (archive) {
+        const replacedClips = new Set(jobs.map(job => job.clipId));
+        setArchives(rows => [
+          ...rows.filter(row => row.failed && !replacedClips.has(row.job.clipId ?? '')),
+          ...jobs.map(job => ({ job, status: '等待上传' })),
+        ]);
+        void saveArchives(jobs);
+      }
       setExportOpen(false);
-      const clipWarning = result.failed.length ? '裁切失败 ' + result.failed.length + ' 段，成功的片段继续归档。' : '';
+      const clipWarning = result.failed.length ? '裁切失败 ' + result.failed.length + ' 段。' : '';
       setExportMessage(clipWarning);
-      void saveArchives(jobs);
-
       if (downloadCopy) {
         try {
           if (selectedClips.length === 1) {
@@ -253,7 +264,7 @@ export default function TaskDetailPage() {
             downloadBlob(new Blob([bytes.buffer], { type: 'application/zip' }), buildClipArchiveName(task.video_filename));
           }
         } catch {
-          setExportMessage([clipWarning, '本地下载失败，素材归档继续。'].filter(Boolean).join(' '));
+          setExportMessage([clipWarning, '本地下载失败。'].filter(Boolean).join(' '));
         }
       }
     } catch (problem) {
@@ -295,6 +306,40 @@ export default function TaskDetailPage() {
         </div>
       </header>
       {error && <p className="form-error page-error" role="alert">{error}</p>}
+      {multimodal && <section className="surface work-panel">
+        <header className="section-heading">
+          <h2>{task.analysis_mode === 'visual_only' ? '仅画面' : '多模态'}分析</h2>
+          {canViewTranscript && <button className="btn-quiet" aria-expanded={evidenceOpen}
+            onClick={() => {
+              setEvidenceClipId(undefined);
+              setEvidenceOpen(!evidenceOpen || Boolean(evidenceClipId));
+            }}>{evidenceOpen && !evidenceClipId ? '收起时间轴' : '查看时间轴证据'}</button>}
+        </header>
+        <div className="work-body form-stack">
+          <p>{['asr', 'visual'].map(name => {
+            const branch = task.branch_status?.[name as 'asr' | 'visual'];
+            const labels: Record<string, string> = {
+              pending: '等待中', running: '处理中', succeeded: '已获取证据', skipped: '已跳过',
+              no_evidence: branch?.reason === 'no_audio_track' ? '无音轨' :
+                branch?.reason === 'no_speech' ? '无有效语音' : '无有效证据', failed: '处理失败',
+            };
+            return (name === 'asr' ? '语音 ' : '画面 ') + (labels[branch?.status ?? 'pending'] ?? '等待中');
+          }).join(' · ')}</p>
+          {task.coverage && <p className="muted tabular">
+            分析范围 {formatClipRange(task.coverage.range_start_ms / 1000, task.coverage.range_end_ms / 1000)} · 保留 {task.coverage.retained_frames} 帧
+            {task.coverage.candidate_frames && ' / ' + task.coverage.candidate_frames + ' 候选帧'}
+            {Boolean(task.coverage.missing?.length) && ' · ' + task.coverage.missing!.length + ' 项画面分析缺失'}
+          </p>}
+          {Boolean(task.warnings?.length) && <ul className="muted">
+            {task.warnings?.map(warning => <li key={warning}>{warning}</li>)}
+          </ul>}
+          {task.degraded && ready && <Link className="back-link" to="/upload">新建分析任务</Link>}
+          {evidenceOpen && <div id="video-evidence">
+            {evidenceClipId && <p>所选片段引用的证据</p>}
+            <VideoEvidencePanel key={taskId + task.status + (evidenceClipId ?? '')} taskId={taskId} clipId={evidenceClipId} />
+          </div>}
+        </div>
+      </section>}
       {!ready && <section className="surface work-panel">
         <header className="section-heading"><h2>视频分析</h2>{active && !transcribing && <span className="tabular">{task.progress}%</span>}</header>
         <div className="work-body form-stack">
@@ -337,6 +382,11 @@ export default function TaskDetailPage() {
                     </label>
                     <div className="clip-info">
                       <strong>{clip.title}</strong>{clip.summary && <p>{clip.summary}</p>}
+                      {Boolean(clip.evidence_ids?.length) && <a className="btn-quiet" href="#video-evidence" onClick={() => {
+                        setEvidenceClipId(clip.id);
+                        setEvidenceOpen(true);
+                        requestAnimationFrame(() => document.getElementById('video-evidence')?.scrollIntoView({ block: 'start' }));
+                      }}>查看片段证据</a>}
                       {archivedClips[clip.id] && <Link className="btn-quiet" to={'/assets/' + archivedClips[clip.id]}>查看已归档素材</Link>}
                       <details>
                         <summary>片段详情与编辑</summary>
@@ -351,7 +401,7 @@ export default function TaskDetailPage() {
         <aside className="surface work-sidebar">
           <div className="section-heading"><h2>裁切与归档</h2><StudioIcon name="download" /></div>
           <div className="work-body form-stack">
-            <p>已选 <strong>{selectedClips.length}</strong> 个片段。裁切后的成品自动保存到素材中心。</p>
+            <p>已选 <strong>{selectedClips.length}</strong> 个片段。可下载成品或保存到素材中心。</p>
             {Boolean(task.skipped_supplemental_count) && <p className="muted">
               有 {task.skipped_supplemental_count} 段候选外时间没有转录文字，裁切时会跳过。
             </p>}
