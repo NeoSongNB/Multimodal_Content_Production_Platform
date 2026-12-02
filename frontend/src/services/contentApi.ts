@@ -1,6 +1,6 @@
 import api, { authenticatedFetch } from './api';
 import { readEventStream } from './eventStream';
-import type { Article, CanvasState, ContentHistory, ContentRun, ContentService, ImageResult, ReusableImage, Topic } from '../types/content';
+import type { Article, CanvasState, ContentHistory, ContentRun, ContentService, ImageResult, Topic } from '../types/content';
 
 const base = '/content-workflows';
 const pageSize = 20;
@@ -25,7 +25,7 @@ export const contentApi: ContentService = {
     const { data: run } = await api.get<ContentRun>(path, { signal });
     const hasTopics = scope ? scope.kind === 'topics' && Boolean(scope.number) : run.status === 'topic_review_pending';
     const hasArticle = scope ? scope.kind === 'article' && Boolean(scope.number ?? run.article_version) : Boolean(run.article_version) && !hasTopics;
-    const hasOutputs = scope ? scope.kind === 'images' : ['generating_images', 'persisting_assets', 'completed', 'partial_failed', 'cancelled'].includes(run.status) ||
+    const hasOutputs = scope ? scope.kind === 'images' : ['visual_review_pending', 'generating_images', 'persisting_assets', 'completed', 'partial_failed', 'cancelled'].includes(run.status) ||
       (run.status === 'failed' && run.failed_node === 'generate_images');
 
     const [topics, article, images] = await Promise.all([
@@ -47,7 +47,7 @@ export const contentApi: ContentService = {
       (decision.stage === 'article_review' && decision.action === 'reject');
     const path = idPath(id) + '/resume';
     if (!stream) {
-      await api.post(path, decision, { headers: writeHeaders(key), params: { defer_images: decision.stage === 'article_review' }, timeout: 0, signal });
+      await api.post(path, decision, { headers: writeHeaders(key), timeout: 0, signal });
       return;
     }
 
@@ -76,6 +76,10 @@ export const contentApi: ContentService = {
   async history(id, signal) {
     const { data } = await api.get<ContentHistory[] | { items: ContentHistory[] }>(idPath(id) + '/history', { signal });
     return Array.isArray(data) ? data : data.items;
+  },
+
+  async generateImage(id, imageItemId, key, signal) {
+    await api.post(idPath(id) + '/generate-image', { image_item_id: imageItemId }, { headers: writeHeaders(key), signal });
   },
 
   async retry(id, ids, key, signal) {
@@ -107,16 +111,13 @@ export const contentCanvasApi = {
   async article(id: string, version: number, signal?: AbortSignal) {
     return (await api.get<Article>(idPath(id) + '/article', { params: { version }, signal })).data;
   },
-  async reusable(id: string, signal?: AbortSignal) {
-    return (await api.get<ReusableImage[]>(idPath(id) + '/reusable-images', { signal })).data;
-  },
   forkTopic(id: string, source: string, round: number, key: string, signal: AbortSignal) {
     return createBranch(id, 'fork-topic', { source_run_id: source, topic_round: round }, key, signal);
   },
   forkArticle(id: string, articleId: string, feedback: string, key: string, signal: AbortSignal) {
     return createBranch(id, 'fork-article', { article_id: articleId, feedback }, key, signal);
   },
-  imagePlan(id: string, articleId: string, slots: (string | null)[], key: string, signal: AbortSignal) {
-    return createBranch(id, 'image-plans', { article_id: articleId, slots }, key, signal);
+  imagePlan(id: string, articleId: string, imageCount: number, key: string, signal: AbortSignal) {
+    return createBranch(id, 'image-plans', { article_id: articleId, image_count: imageCount }, key, signal);
   },
 };

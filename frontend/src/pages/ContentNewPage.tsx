@@ -33,7 +33,6 @@ export default function ContentNewPage() {
       topic_direction: String(data.get('direction')).trim(),
       topic_count: Number(data.get('topics') ?? 5),
       article_length: { min_words: Number(data.get('min') ?? 800), max_words: Number(data.get('max') ?? 1200) },
-      image_count: Number(data.get('images') ?? 3),
       target_platform: String(data.get('platform') ?? '').trim() || undefined,
       article_tone: String(data.get('tone') ?? '').trim() || undefined,
       ...referenceInput(references),
@@ -71,7 +70,6 @@ export default function ContentNewPage() {
             <label>目标平台<input name="platform" maxLength={50} defaultValue="小红书" /></label>
             <label>文章语气<input name="tone" maxLength={200} placeholder="例如：实用、口语化" /></label>
             <label>候选数量<input name="topics" type="number" min={1} step={1} max={12} defaultValue={5} required /></label>
-            <label>配图数量<input name="images" type="number" min={1} step={1} max={6} defaultValue={3} required /></label>
             <label>最少字数<input name="min" type="number" min={1} max={4000} step={1} defaultValue={800} required /></label>
             <label>最多字数<input name="max" type="number" min={1} max={4000} step={1} defaultValue={1200} required /></label>
           </div>

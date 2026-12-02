@@ -1,8 +1,6 @@
 """Project 2's two-review graph with Project A input and failure routing."""
 
-import asyncio
 import logging
-from collections.abc import Awaitable, Callable
 from time import perf_counter
 from typing import Literal
 from uuid import uuid4
@@ -11,11 +9,10 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from .providers import ContentLLM, ImageService, ModelResult
-from .state import ContentProductionState, ImageItem, ProductionInput, Review
+from .providers import ContentLLM, ModelResult
+from .state import ContentProductionState, ProductionInput, Review
 
 logger = logging.getLogger(__name__)
-StoreImage = Callable[[str, int, bytes], Awaitable[str]]
 
 
 def validate_review(value: dict, pause: dict) -> Review:
@@ -88,11 +85,8 @@ def valid_lines(value: str | list[str], expected_count: int) -> list[str]:
     return lines
 
 
-def build_content_graph(
-    llm: ContentLLM, images: ImageService, store_image: StoreImage, checkpointer,
-    *, process_images=None
-):
-    """Compile a graph using injected model and image storage adapters."""
+def build_content_graph(llm: ContentLLM, checkpointer):
+    """Compile the writing and visual planning graph with an injected text model."""
 
     async def plan_topics(state: ContentProductionState) -> dict:
         started = perf_counter()
@@ -180,7 +174,7 @@ def build_content_graph(
 
     def article_review(
         state: ContentProductionState,
-    ) -> Command[Literal["write_article", "extract_visuals"]]:
+    ) -> Command[Literal["write_article", "__end__"]]:
         review = await_review(
             {
                 "stage": "article_review",
@@ -198,10 +192,10 @@ def build_content_graph(
                 },
             )
         return Command(
-            goto="extract_visuals",
+            goto=END,
             update={
                 "approved_article_version": state["article_version"],
-                "status": "extracting_visuals",
+                "status": "completed",
             },
         )
 
@@ -217,69 +211,8 @@ def build_content_graph(
             return failure(state, "extract_visuals", started, error)
         return {
             "visual_points": points,
-            "status": "generating_images",
+            "status": "visual_review_pending",
             "node_metrics": metrics(state, "extract_visuals", started, result),
-        }
-
-    async def generate_images(state: ContentProductionState) -> dict:
-        started = perf_counter()
-        if process_images is not None:
-            items = await process_images(state, images, store_image)
-            return image_state(state, items, started)
-
-        async def generate_item(index: int, point: str) -> ImageItem:
-            item: ImageItem = {
-                "index": index,
-                "visual_point": point,
-                "status": "failed",
-            }
-            try:
-                content = await images.generate(point)
-                if not content:
-                    raise ValueError("empty image")
-            except Exception as error:
-                logger.warning(
-                    "Content image %s/%d generation failed (%s)",
-                    state["workflow_id"],
-                    index,
-                    type(error).__name__,
-                )
-                item["error_stage"] = "generation"
-                return item
-            try:
-                item["asset_id"] = await store_image(
-                    state["workflow_id"], index, content
-                )
-                item["status"] = "completed"
-            except Exception as error:
-                logger.warning(
-                    "Content image %s/%d storage failed (%s)",
-                    state["workflow_id"],
-                    index,
-                    type(error).__name__,
-                )
-                item["error_stage"] = "storage"
-            return item
-
-        items = await asyncio.gather(
-            *(
-                generate_item(index, point)
-                for index, point in enumerate(state["visual_points"])
-            )
-        )
-        return image_state(state, items, started)
-
-    def image_state(state, items, started):
-        successes = sum(item["status"] == "completed" for item in items)
-        status = "failed"
-        if successes:
-            status = "completed" if successes == len(items) else "partial_failed"
-        return {
-            "image_generation_items": items,
-            "status": status,
-            "failed_node": "" if status == "completed" else "generate_images",
-            "error": "" if status == "completed" else "部分或全部配图未完成",
-            "node_metrics": metrics(state, "generate_images", started),
         }
 
     def route(state: ContentProductionState) -> Literal["failed", "advance"]:
@@ -301,7 +234,6 @@ def build_content_graph(
     graph.add_node("write_article", write_article)
     graph.add_node("article_review", article_review)
     graph.add_node("extract_visuals", extract_visuals)
-    graph.add_node("generate_images", generate_images)
     graph.add_conditional_edges(
         START, lambda state: state.get("entry", "topics"),
         {"topics": "topic_selection", "topic_review": "topic_selection",
@@ -313,8 +245,5 @@ def build_content_graph(
     graph.add_conditional_edges(
         "write_article", route, {"failed": END, "advance": "article_review"}
     )
-    graph.add_conditional_edges(
-        "extract_visuals", route, {"failed": END, "advance": "generate_images"}
-    )
-    graph.add_edge("generate_images", END)
+    graph.add_edge("extract_visuals", END)
     return graph.compile(checkpointer=checkpointer)

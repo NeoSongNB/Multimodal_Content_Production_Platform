@@ -236,6 +236,26 @@ async def advance_to_article(client, owner, payload):
     return url, (await client.get(url + "/article", headers=owner)).json()
 
 
+async def start_visual_plan(client, owner, url, article, count):
+    approval = {"stage": "article_review", "action": "approve", "data": {"article_version": article["article_version"]}}
+    assert (await client.post(url + "/resume", headers={**owner, "Idempotency-Key": "approve"}, json=approval)).status_code == 202
+    response = await client.post(url + "/image-plans", headers={**owner, "Idempotency-Key": "extract"},
+                                 json={"article_id": article["article_id"], "image_count": count})
+    assert response.status_code == 202, response.text
+    return url.rsplit("/", 1)[0] + "/" + response.json()["node_id"].split(":")[1]
+
+
+async def planned_images(client, owner, url):
+    await wait_status(client, owner, url, "visual_review_pending")
+    return (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]
+
+
+async def render_visual_plan(client, owner, url, item):
+    response = await client.post(url + "/generate-image", headers={**owner, "Idempotency-Key": "render-" + item["id"]},
+                                 json={"image_item_id": item["id"]})
+    assert response.status_code == 202, response.text
+
+
 @pytest.mark.asyncio
 async def test_content_reference_partial_archive_retry_and_cancellation(env, monkeypatch):
     client, sessions, _ = env
@@ -269,17 +289,21 @@ async def test_content_reference_partial_archive_retry_and_cancellation(env, mon
         return original_put(*args)
     monkeypatch.setattr(runtime.MockContentProvider, "generate", count_image)
     monkeypatch.setattr(storage, "put", fail_upload_once)
-    approval = {"stage": "article_review", "action": "approve", "data": {"article_version": article["article_version"]}}
-    assert (await client.post(url + "/resume", headers={**owner, "Idempotency-Key": "approve"}, json=approval)).status_code == 202
-    await wait_status(client, owner, url, "partial_failed")
-    images = (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]
+    image_url = await start_visual_plan(client, owner, url, article, 2)
+    first, second = await planned_images(client, owner, image_url)
+    assert not calls
+    await render_visual_plan(client, owner, image_url, first)
+    await wait_status(client, owner, image_url, "visual_review_pending")
+    await render_visual_plan(client, owner, image_url, second)
+    await wait_status(client, owner, image_url, "partial_failed")
+    images = (await client.get(image_url + "/outputs", headers=owner)).json()["image_generation_items"]
     failed = next(item for item in images if item["status"] == "failed")
     initial = next(item["asset_id"] for item in images if item["status"] == "completed")
     assert failed["error_stage"] == "storage"
-    assert (await client.post(url + "/retry", headers={**owner, "Idempotency-Key": "retry-1"},
+    assert (await client.post(image_url + "/retry", headers={**owner, "Idempotency-Key": "retry-1"},
                               json={"image_item_ids": [failed["id"]]})).status_code == 202
-    await wait_status(client, owner, url, "completed")
-    ids = [item["asset_id"] for item in (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]]
+    await wait_status(client, owner, image_url, "completed")
+    ids = [item["asset_id"] for item in (await client.get(image_url + "/outputs", headers=owner)).json()["image_generation_items"]]
     assert initial in ids and len(set(ids)) == 2 and len(calls) == 2
     detail = (await client.get("/api/v1/assets/" + ids[0], headers=owner)).json()
     assert {relation["related_type"] for relation in detail["relations"]} == {"content_workflow", "content_article", "image_item"}
@@ -292,12 +316,14 @@ async def test_content_reference_partial_archive_retry_and_cancellation(env, mon
         await continue_generation.wait()
         return await generated(self, point)
     monkeypatch.setattr(runtime.MockContentProvider, "generate", delayed)
-    assert (await client.post(run + "/resume", headers={**owner, "Idempotency-Key": "approve"}, json=approval)).status_code == 202
+    image_url = await start_visual_plan(client, owner, run, draft, 1)
+    (item,) = await planned_images(client, owner, image_url)
+    await render_visual_plan(client, owner, image_url, item)
     await asyncio.wait_for(reached.wait(), timeout=4)
-    assert (await client.delete(run, headers=owner)).json()["status"] == "cancelled"
+    assert (await client.delete(image_url, headers=owner)).json()["status"] == "cancelled"
     continue_generation.set()
     await asyncio.gather(*list(runtime.jobs.values()))
-    items = (await client.get(run + "/outputs", headers=owner)).json()["image_generation_items"]
+    items = (await client.get(image_url + "/outputs", headers=owner)).json()["image_generation_items"]
     assert len(items) == 1 and items[0]["status"] == "cancelled" and "asset_id" not in items[0]
     async with sessions() as db:
         assert await db.scalar(select(func.count()).select_from(Asset)) == 3

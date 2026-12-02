@@ -29,8 +29,8 @@
 .canvas-node .status-pill { position: absolute; bottom: 7px; right: 9px; padding: 1px 6px; font-size: 10px; }
 .image-plan-form { margin-top: 15px; padding: 15px; background: #fafaff; border: 1px solid var(--divider); border-radius: var(--radius); }
 .image-plan-form h3 { font-weight: 700; }
-.image-plan-slot { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
-.image-plan-slot label { display: grid; gap: 4px; font-size: 13px; }
+.image-plan-count { max-width: 240px; }
+.image-review-help { margin-bottom: 12px; }
 .content-node-head { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
 .content-node-toolbar { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
 @media (prefers-reduced-motion: reduce) { .canvas-node { transition: none; } }

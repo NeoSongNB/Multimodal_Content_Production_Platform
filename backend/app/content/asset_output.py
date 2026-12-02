@@ -5,7 +5,7 @@ import logging
 from datetime import timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import select
 
@@ -17,7 +17,7 @@ from app.db import async_session
 from .models import ContentArticle, ContentRun, GeneratedImage
 
 logger = logging.getLogger(__name__)
-image_slots = asyncio.Semaphore(6)
+image_limit = asyncio.Semaphore(6)
 
 
 class ExecutionEnded(Exception):
@@ -67,50 +67,16 @@ def stored_image(item):
     }
 
 
+def historical_reused_images(run):
+    # Before visual review, reused assets were stored in the branch metadata.
+    return {index: UUID(asset_id) for index, asset_id in enumerate((run.origin or {}).get("slots", [])) if asset_id}
+
+
 class ImageOutput:
     def __init__(self, run_id, execution_id):
         self.run_id = run_id
         self.execution_id = execution_id
         self.parallel = asyncio.Semaphore(3)
-
-    async def prepare(self, state):
-        async with async_session() as db:
-            run = await active_run(db, self.run_id, self.execution_id)
-            origin = run.origin or {}
-            if origin.get("kind") == "images":
-                article = await db.get(ContentArticle, UUID(origin["article_id"]))
-                positions = [index for index, asset_id in enumerate(origin["slots"]) if asset_id is None]
-            else:
-                article = await db.scalar(select(ContentArticle).where(
-                    ContentArticle.workflow_id == run.id,
-                    ContentArticle.version == state["approved_article_version"],
-                ))
-                positions = range(len(state["visual_points"]))
-            if article is None:
-                raise RuntimeError("approved article version missing")
-            existing = (await db.scalars(select(GeneratedImage).where(GeneratedImage.workflow_id == run.id))).all()
-            if not existing:
-                existing = [
-                    GeneratedImage(id=uuid4(), workflow_id=run.id, article_id=article.id,
-                                   image_index=index, visual_point=point, status="pending")
-                    for index, point in zip(positions, state["visual_points"], strict=True)
-                ]
-                db.add_all(existing)
-            if any(item.article_id != article.id for item in existing):
-                raise ExecutionEnded
-            run.status = "generating_images"
-            await db.commit()
-            return existing
-
-    async def __call__(self, state, provider, store_image):
-        items = await self.prepare(state)
-        results = await self.process(items, provider, store_image)
-        async with async_session() as db:
-            run = await active_run(db, self.run_id, self.execution_id, lock=False)
-            for index, asset_id in enumerate((run.origin or {}).get("slots", [])):
-                if asset_id:
-                    results.append({"index": index, "status": "completed", "asset_id": asset_id})
-        return sorted(results, key=lambda result: result["index"])
 
     async def process(self, items, provider, store_image):
         return await asyncio.gather(*(self.process_one(item, provider, store_image) for item in items))
@@ -120,7 +86,7 @@ class ImageOutput:
             return stored_image(previous)
         stage = "generation"
         try:
-            async with self.parallel, image_slots:
+            async with self.parallel, image_limit:
                 async with async_session() as db:
                     await active_run(db, self.run_id, self.execution_id)
                     item = await db.get(GeneratedImage, previous.id)

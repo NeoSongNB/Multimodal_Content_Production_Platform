@@ -1,5 +1,3 @@
-import asyncio
-
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -10,12 +8,9 @@ from app.content.workflow import build_content_graph, validate_review
 
 
 class MockModels:
-    def __init__(self, bad_node="", bad_images=()):
+    def __init__(self, bad_node=""):
         self.calls = []
         self.bad_node = bad_node
-        self.bad_images = bad_images
-        self.running_images = 0
-        self.max_parallel = 0
 
     async def plan_topics(self, request, feedback):
         self.calls.append(("planner", request.context, feedback))
@@ -46,28 +41,9 @@ class MockModels:
         )
         return ModelResult(points, "mock")
 
-    async def generate(self, point):
-        self.running_images += 1
-        self.max_parallel = max(self.max_parallel, self.running_images)
-        await asyncio.sleep(0)
-        self.running_images -= 1
-        if point in self.bad_images:
-            raise OSError("mock image failure")
-        return point.encode()
 
-
-def setup_graph(models, fail_storage=()):
-    assets = {}
-
-    async def store(workflow_id, index, content):
-        if index in fail_storage:
-            raise OSError("mock storage failure")
-        asset_id = f"{workflow_id}:{index}"
-        assets[asset_id] = content
-        return asset_id
-
-    graph = build_content_graph(models, models, store, InMemorySaver())
-    return graph, assets, {"configurable": {"thread_id": "test-thread"}}
+def setup_graph(models):
+    return build_content_graph(models, InMemorySaver()), {"configurable": {"thread_id": "test-thread"}}
 
 
 def review(stage, action, **data):
@@ -96,9 +72,9 @@ def select_topic(result):
 
 
 @pytest.mark.asyncio
-async def test_both_review_loops_streaming_and_parallel_images():
+async def test_both_article_review_loops_stream_and_stop_after_approval():
     models = MockModels()
-    graph, assets, config = setup_graph(models)
+    graph, config = setup_graph(models)
     first = await start(graph, config)
     assert pause(first)["stage"] == "topic_review"
     assert len(pause(first)["topic_candidates"]) == 5
@@ -138,16 +114,13 @@ async def test_both_review_loops_streaming_and_parallel_images():
     assert pause(revised)["article_version"] == 2
     assert revised["selected_topic"] == selected
     assert models.calls[-1] == ("writer", selected, "补充示例", "# 草稿初稿", [])
-    assert not assets
     result = await graph.ainvoke(
         Command(resume=review("article_review", "approve", article_version=2)), config
     )
-    assert models.calls[-1] == ("visualizer", "# 草稿补充示例")
+    assert all(call[0] != "visualizer" for call in models.calls)
     assert result["approved_article_version"] == 2
     assert result["status"] == "completed"
     assert result["topic_revision_count"] == result["article_revision_count"] == 1
-    assert set(assets) == {"wf:0", "wf:1", "wf:2"}
-    assert models.max_parallel == 3
 
 
 @pytest.mark.asyncio
@@ -161,26 +134,22 @@ async def test_both_review_loops_streaming_and_parallel_images():
 )
 async def test_failure_stops_downstream_nodes(bad_node, failed_node):
     models = MockModels(bad_node=bad_node)
-    graph, assets, config = setup_graph(models)
+    graph, config = setup_graph(models)
     result = await start(graph, config)
     if bad_node != "planner":
         result = await graph.ainvoke(Command(resume=select_topic(result)), config)
     if bad_node == "visualizer":
-        result = await graph.ainvoke(
-            Command(resume=review("article_review", "approve", article_version=1)),
-            config,
-        )
+        result = await graph.ainvoke({"entry": "images", "article_content": result["article_content"]}, config)
     assert not result.get("__interrupt__")
-    assert not assets
     assert result["status"] == "failed"
     assert result["failed_node"] == failed_node
     assert models.calls[-1][0] == bad_node
 
 
 @pytest.mark.asyncio
-async def test_clip_context_custom_parameters_and_partial_failure():
-    models = MockModels(bad_images=("图片0",))
-    graph, assets, config = setup_graph(models, fail_storage=(1,))
+async def test_clip_context_custom_parameters_and_visual_review():
+    models = MockModels()
+    graph, config = setup_graph(models)
     source = [
         {
             "task_id": "video",
@@ -191,28 +160,20 @@ async def test_clip_context_custom_parameters_and_partial_failure():
             "end_time": 7.0,
         }
     ]
-    result = await start(graph, config, topic_count=2, image_count=4, context=source)
+    result = await start(graph, config, topic_count=2, image_count=2, context=source)
     assert len(pause(result)["topic_candidates"]) == 2
     result = await graph.ainvoke(Command(resume=select_topic(result)), config)
     assert models.calls[0][1] == source
     assert models.calls[1][-1] == source
-    result = await graph.ainvoke(
-        Command(resume=review("article_review", "approve", article_version=1)), config
-    )
-    assert result["status"] == "partial_failed"
-    assert [item.get("error_stage") for item in result["image_generation_items"]] == [
-        "generation",
-        "storage",
-        None,
-        None,
-    ]
-    assert set(assets) == {"wf:2", "wf:3"}
+    result = await graph.ainvoke({"entry": "images", "article_content": result["article_content"]}, config)
+    assert result["status"] == "visual_review_pending"
+    assert result["visual_points"] == ["图片0", "图片1"]
 
 
 @pytest.mark.asyncio
 async def test_stale_review_does_not_advance_graph():
     models = MockModels()
-    graph, _, config = setup_graph(models)
+    graph, config = setup_graph(models)
     first = await start(graph, config)
     valid = select_topic(first)
     invalid = review(

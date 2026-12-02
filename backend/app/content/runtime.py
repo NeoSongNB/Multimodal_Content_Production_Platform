@@ -5,6 +5,7 @@ import base64
 import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from uuid import UUID
 
 import httpx
 from fastapi import HTTPException
@@ -17,7 +18,7 @@ from app.assets.models import now
 from app.config import settings
 from app.db import async_session
 from app.services.text_client import open_text_client
-from .asset_output import ExecutionEnded, ImageOutput, active_run
+from .asset_output import ExecutionEnded, ImageOutput, active_run, historical_reused_images
 from .checkpoints import postgres_saver, setup_saver
 from .models import ContentArticle, ContentRun, ContentTopicRound, GeneratedImage
 from .providers import ContentLLM, ImageService, ModelResult
@@ -60,26 +61,34 @@ class MockContentProvider:
         return base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGMMcj3AgA0wYRUdtBIAD/MBZzwhYEcAAAAASUVORK5CYII=")
 
 
-def validate_provider_config():
-    if not settings.content_mock and not all((
-        settings.text_api_key, settings.text_base_url, settings.text_model,
-        settings.image_api_key, settings.image_base_url, settings.image_model,
-    )):
-        raise HTTPException(503, "图文模型尚未配置。本地演示可启用 CONTENT_MOCK")
+def validate_provider_config(*, image=False):
+    if settings.content_mock:
+        return
+    if image:
+        if not all((settings.image_api_key, settings.image_base_url, settings.image_model)):
+            raise HTTPException(503, "生图模型尚未配置。本地演示可启用 CONTENT_MOCK")
+    elif not all((settings.text_api_key, settings.text_base_url, settings.text_model)):
+        raise HTTPException(503, "图文文字模型尚未配置。本地演示可启用 CONTENT_MOCK")
 
 
 @asynccontextmanager
-async def open_providers():
+async def open_content_text():
     if settings.content_mock:
-        mock = MockContentProvider()
-        yield mock, mock
+        yield MockContentProvider()
     else:
         validate_provider_config()
-        async with (
-            open_text_client(max_retries=0, timeout=60) as llm,
-            httpx.AsyncClient(timeout=100) as image_client,
-        ):
-            yield ContentLLM(llm, settings.text_model, options=settings.text_options), ImageService(
+        async with open_text_client(max_retries=0, timeout=60) as llm:
+            yield ContentLLM(llm, settings.text_model, options=settings.text_options)
+
+
+@asynccontextmanager
+async def open_content_image():
+    if settings.content_mock:
+        yield MockContentProvider()
+    else:
+        validate_provider_config(image=True)
+        async with httpx.AsyncClient(timeout=100) as image_client:
+            yield ImageService(
                 image_client, settings.image_api_key, settings.image_model, settings.image_base_url,
                 size=settings.ark_image_size if settings.model_provider == "ark" else "1728x2304",
             )
@@ -125,6 +134,16 @@ async def save_state(run_id, execution_id, values):
                     workflow_id=run_id, version=values["article_version"], body=values["article_content"],
                     display_version=(latest or 0) + 1,
                 ))
+        if run.status == "extracting_visuals" and values["status"] == "visual_review_pending":
+            origin = run.origin or {}
+            article_id = UUID(origin["article_id"]) if origin.get("kind") == "images" else await db.scalar(
+                select(ContentArticle.id).where(ContentArticle.workflow_id == run.id,
+                                               ContentArticle.version == values["approved_article_version"]))
+            if article_id is None:
+                raise RuntimeError("source article version missing")
+            db.add_all(GeneratedImage(workflow_id=run.id, article_id=article_id,
+                                      image_index=index, visual_point=point, status="planned")
+                       for index, point in enumerate(values["visual_points"]))
         run.state = values
         run.status = values["status"]
         run.execution_id = None
@@ -139,11 +158,14 @@ async def emit_failure(run_id, execution_id):
         if had_images:
             rows = await db.scalars(select(GeneratedImage).where(
                 GeneratedImage.workflow_id == run_id, GeneratedImage.asset_id.is_(None),
+                GeneratedImage.status.in_(("pending", "generating")),
             ))
             for row in rows:
                 row.status, row.error_stage = "failed", ("storage" if row.object_key else "generation")
-        run.status = "failed"
-        run.state = {**run.state, "status": "failed", "failed_node": "generate_images" if had_images else "",
+        status, has_failures = await image_run_result(db, run) if had_images else ("failed", False)
+        failed_node = "generate_images" if has_failures else "extract_visuals" if run.status == "extracting_visuals" else ""
+        run.status = status
+        run.state = {**run.state, "status": status, "failed_node": failed_node,
                      "error": "本次执行中断，可查看已保存的产物"}
         run.execution_id = run.execution_started_at = None
         await db.commit()
@@ -163,15 +185,13 @@ async def expire_interrupted(db, run):
 async def execute(run_id, execution_id, kind, payload, events):
     result_error = None
     try:
-        async with asyncio.timeout(RUN_TIMEOUT), open_providers() as (llm, images):
-            output = ImageOutput(run_id, execution_id)
-            if kind == "retry":
-                await retry_images(run_id, execution_id, payload, output, images)
+        async with asyncio.timeout(RUN_TIMEOUT):
+            if kind == "render_images":
+                async with open_content_image() as images:
+                    await render_images(run_id, execution_id, payload, images)
             else:
-                async with open_checkpointer() as saver:
-                    graph = build_content_graph(
-                        llm, images, output.store_image, saver, process_images=output,
-                    )
+                async with open_content_text() as llm, open_checkpointer() as saver:
+                    graph = build_content_graph(llm, saver)
                     config = {"configurable": {"thread_id": str(run_id)}}
                     if kind == "create":
                         graph_input = {"workflow_id": str(run_id), "request": payload}
@@ -208,25 +228,33 @@ async def execute(run_id, execution_id, kind, payload, events):
             events.put_nowait({"type": "error", "data": {"message": result_error}} if result_error else {"type": "done"})
 
 
-async def retry_images(run_id, execution_id, ids, output, images):
+async def image_run_result(db, run):
+    rows = (await db.scalars(select(GeneratedImage).where(GeneratedImage.workflow_id == run.id))).all()
+    failed = any(item.status == "failed" for item in rows)
+    if any(item.status == "planned" for item in rows):
+        return "visual_review_pending", failed
+    successes = sum(item.asset_id is not None for item in rows)
+    if rows and successes == len(rows):
+        return "completed", failed
+    return ("partial_failed" if successes or historical_reused_images(run) else "failed"), failed
+
+
+async def render_images(run_id, execution_id, ids, images):
     async with async_session() as db:
         run = await active_run(db, run_id, execution_id, lock=False)
-        query = select(GeneratedImage).where(
+        items = (await db.scalars(select(GeneratedImage).where(
             GeneratedImage.workflow_id == run_id, GeneratedImage.asset_id.is_(None),
-        )
-        if ids:
-            query = query.where(GeneratedImage.id.in_(ids))
-        items = (await db.scalars(query)).all()
+            GeneratedImage.id.in_(ids), GeneratedImage.status == "pending",
+        ))).all()
         previous = run.state
-        reused = any((run.origin or {}).get("slots", []))
+    output = ImageOutput(run_id, execution_id)
     await output.process(items, images, output.store_image)
     async with async_session() as db:
-        rows = (await db.scalars(select(GeneratedImage).where(GeneratedImage.workflow_id == run_id))).all()
-        successes = sum(item.asset_id is not None for item in rows)
-    status = "completed" if rows and successes == len(rows) else "partial_failed" if successes or reused else "failed"
+        run = await active_run(db, run_id, execution_id, lock=False)
+        status, has_failures = await image_run_result(db, run)
     await save_state(run_id, execution_id, {
-        **previous, "status": status, "failed_node": "" if status == "completed" else "generate_images",
-        "error": "" if status == "completed" else "部分或全部配图未完成",
+        **previous, "status": status, "failed_node": "generate_images" if has_failures else "",
+        "error": "部分或全部配图未完成" if has_failures else "",
     })
 
 

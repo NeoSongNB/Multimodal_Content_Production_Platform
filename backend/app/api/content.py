@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from app.api.assets import Assets
 from app.assets.models import Asset, now
 from app.assets.storage import get_storage
-from app.content.asset_output import stored_image
+from app.content.asset_output import historical_reused_images, stored_image
 from app.content.canvas import article_can_plan_images, article_node, image_node, read_canvas, stored_topics, topic_node
 from app.content.context import load_clip_context
 from app.content.models import ContentAction, ContentArticle, ContentRun, ContentTopicRound, GeneratedImage
@@ -53,8 +53,11 @@ class ArticleFork(Input):
 
 class ImagePlan(Input):
     article_id: UUID
-    # A null slot requests a new image. An empty plan saves the article without images.
-    slots: list[UUID | None] = Field(default_factory=list, max_length=6)
+    image_count: int = Field(strict=True, ge=1, le=2)
+
+
+class GenerateImage(Input):
+    image_item_id: UUID
 
 
 async def owned_run(assets, run_id, *, lock=False):
@@ -164,21 +167,15 @@ async def outputs(workflow_id: UUID, assets: Assets):
         if run.status == "cancelled" and item.asset_id is None:
             data["status"] = "cancelled"
         images.append(data)
-    slots = (run.origin or {}).get("slots", [])
-    reused_ids = [UUID(asset_id) for asset_id in slots if asset_id]
+    historical = historical_reused_images(run)
     available = dict((await assets.db.execute(select(Asset.id, Asset.title).where(
-        Asset.owner_id == assets.owner, Asset.status == "active", Asset.id.in_(reused_ids),
-    ))).all()) if reused_ids else {}
-    actual = {item["index"]: item for item in images}
-    for index, asset_id in enumerate(slots):
-        if asset_id:
-            title = available.get(UUID(asset_id))
-            actual[index] = {"index": index, "status": "completed", "reused": True,
-                             **({"asset_id": asset_id, "visual_point": title} if title is not None else {})}
-        elif index not in actual:
-            status = run.status if run.status in {"failed", "cancelled"} else "pending"
-            actual[index] = {"index": index, "status": status, "error_stage": "visuals"}
-    return {"image_generation_items": [actual[index] for index in sorted(actual)]}
+        Asset.owner_id == assets.owner, Asset.status == "active", Asset.id.in_(historical.values()),
+    ))).all()) if historical else {}
+    for index, asset_id in historical.items():
+        title = available.get(asset_id)
+        images.append({"index": index, "status": "completed", "reused": True,
+                       **({"asset_id": asset_id, "visual_point": title} if title is not None else {})})
+    return {"image_generation_items": sorted(images, key=lambda item: item["index"])}
 
 
 @router.get("/{workflow_id}/history")
@@ -194,8 +191,10 @@ async def existing_action(assets, run_id, key, kind, payload):
     old = await assets.db.scalar(select(ContentAction).where(
         ContentAction.workflow_id == run_id, ContentAction.action_key == key,
     ))
-    if old and (old.kind != kind or old.data != payload):
-        raise HTTPException(409, "该幂等键已用于其他工作流操作")
+    if old:
+        previous = {key: value for key, value in old.data.items() if key != "defer_images"} if old.kind == "review" else old.data
+        if old.kind != kind or previous != payload:
+            raise HTTPException(409, "该幂等键已用于其他工作流操作")
     return old
 
 
@@ -207,11 +206,9 @@ async def begin_action(assets, run, key, kind, payload, status):
     return action
 
 
-async def submit_review(assets, workflow_id, data: Review, key, events=None, defer_images=False):
+async def submit_review(assets, workflow_id, data: Review, key, events=None):
     run = await owned_run(assets, workflow_id, lock=True)
     review = data.model_dump()
-    if defer_images:
-        review["defer_images"] = True
     if await existing_action(assets, run.id, key, "review", review):
         if events is not None:
             events.put_nowait({"type": "done"})
@@ -222,9 +219,7 @@ async def submit_review(assets, workflow_id, data: Review, key, events=None, def
         validate_review(data.model_dump(), {**run.state, "stage": data.stage})
     except ValueError as error:
         raise HTTPException(409, str(error)) from None
-    if defer_images:
-        if data.stage != "article_review" or data.action != "approve":
-            raise HTTPException(422, "仅文章审核通过可以暂缓配图")
+    if data.stage == "article_review" and data.action == "approve":
         assets.db.add(ContentAction(workflow_id=run.id, action_key=key, kind="review", data=review))
         run.status = "completed"
         run.state = {**run.state, "status": "completed", "approved_article_version": data.data.article_version}
@@ -240,9 +235,7 @@ async def submit_review(assets, workflow_id, data: Review, key, events=None, def
                                            candidates=run.state["topic_candidates"]))
         status = "writing_article" if data.action == "approve" else "regenerating_topics"
     else:
-        if data.action == "approve":
-            get_storage()
-        status = "extracting_visuals" if data.action == "approve" else "rewriting_article"
+        status = "rewriting_article"
     action = await begin_action(assets, run, key, "review", review, status)
     if seed:
         launch(run.id, action.id, "seed_topic_review", {"seed": seed, "review": review}, events)
@@ -252,8 +245,8 @@ async def submit_review(assets, workflow_id, data: Review, key, events=None, def
 
 
 @router.post("/{workflow_id}/resume", status_code=202)
-async def resume(workflow_id: UUID, data: Review, assets: Assets, key: IdempotencyKey, defer_images: bool = False):
-    return await submit_review(assets, workflow_id, data, key, defer_images=defer_images)
+async def resume(workflow_id: UUID, data: Review, assets: Assets, key: IdempotencyKey):
+    return await submit_review(assets, workflow_id, data, key)
 
 
 @router.post("/{workflow_id}/resume/stream")
@@ -286,18 +279,41 @@ async def retry(workflow_id: UUID, data: RetryItems, assets: Assets, key: Idempo
     wanted = sorted(set(map(str, data.image_item_ids)))
     if await existing_action(assets, run.id, key, "retry", {"image_item_ids": wanted}):
         return view(run)
-    if run.status not in {"partial_failed", "failed"} or run.state.get("failed_node") != "generate_images":
+    if run.status not in {"visual_review_pending", "partial_failed", "failed"} or run.state.get("failed_node") != "generate_images":
         raise HTTPException(409, "当前没有需要重试的配图")
     items = (await assets.db.scalars(select(GeneratedImage).where(
-        GeneratedImage.workflow_id == run.id, GeneratedImage.asset_id.is_(None),
+        GeneratedImage.workflow_id == run.id, GeneratedImage.asset_id.is_(None), GeneratedImage.status == "failed",
     ))).all()
     if not items or (wanted and not set(wanted).issubset({str(item.id) for item in items})):
         raise HTTPException(404, "待重试的配图不存在")
-    validate_provider_config()
+    return await start_image_render(assets, run, [item for item in items if not wanted or str(item.id) in wanted],
+                                    key, "retry", {"image_item_ids": wanted})
+
+
+async def start_image_render(assets, run, items, key, kind, payload):
+    validate_provider_config(image=True)
     get_storage()
-    action = await begin_action(assets, run, key, "retry", {"image_item_ids": wanted}, "generating_images")
-    launch(run.id, action.id, "retry", data.image_item_ids)
+    for item in items:
+        item.status = "pending"
+    action = await begin_action(assets, run, key, kind, payload, "generating_images")
+    launch(run.id, action.id, "render_images", [item.id for item in items])
     return view(run)
+
+
+@router.post("/{workflow_id}/generate-image", status_code=202)
+async def generate_image(workflow_id: UUID, data: GenerateImage, assets: Assets, key: IdempotencyKey):
+    run = await owned_run(assets, workflow_id, lock=True)
+    payload = data.model_dump(mode="json")
+    if await existing_action(assets, run.id, key, "generate_image", payload):
+        return view(run)
+    if run.status != "visual_review_pending":
+        raise HTTPException(409, "当前没有可确认生图的视觉方案")
+    item = await assets.db.get(GeneratedImage, data.image_item_id)
+    if item is None or item.workflow_id != run.id:
+        raise HTTPException(404, "视觉方案不存在")
+    if item.status != "planned":
+        raise HTTPException(409, "此视觉方案已提交")
+    return await start_image_render(assets, run, [item], key, "generate_image", payload)
 
 
 @router.delete("/{workflow_id}")
@@ -305,7 +321,7 @@ async def cancel(workflow_id: UUID, assets: Assets):
     run = await owned_run(assets, workflow_id, lock=True)
     if run.status == "cancelled":
         return view(run)
-    if run.status not in ACTIVE_STATUSES | {"topic_review_pending", "article_review_pending", "partial_failed", "failed"}:
+    if run.status not in ACTIVE_STATUSES | {"topic_review_pending", "article_review_pending", "visual_review_pending", "partial_failed", "failed"}:
         raise HTTPException(409, "工作流已完成")
     run.status, run.execution_id, run.execution_started_at = "cancelled", None, now()
     await assets.db.commit()
@@ -364,18 +380,6 @@ async def save_branch(assets, run, seed=None):
 async def canvas(workflow_id: UUID, assets: Assets):
     root = await canvas_root(assets, workflow_id)
     return await read_canvas(assets.db, root)
-
-
-@router.get("/{workflow_id}/reusable-images")
-async def reusable_images(workflow_id: UUID, assets: Assets):
-    root = await canvas_root(assets, workflow_id)
-    rows = await assets.db.execute(select(Asset.id, Asset.title, GeneratedImage.image_index)
-        .join(GeneratedImage, GeneratedImage.asset_id == Asset.id)
-        .join(ContentRun, ContentRun.id == GeneratedImage.workflow_id)
-        .where(Asset.owner_id == root.owner_id, Asset.status == "active", ContentRun.owner_id == root.owner_id,
-               (ContentRun.id == root.id) | (ContentRun.root_id == root.id))
-        .order_by(Asset.created_at.desc(), GeneratedImage.image_index))
-    return [{"id": asset_id, "title": title, "index": index} for asset_id, title, index in rows]
 
 
 @router.post("/{workflow_id}/fork-topic", status_code=202)
@@ -438,30 +442,16 @@ async def image_plan(workflow_id: UUID, data: ImagePlan, assets: Assets, key: Id
         ).limit(1))
         if not article_can_plan_images(source, article.version, reviewed=review_id is not None):
             raise HTTPException(409, "请先通过本版文章的审核")
-    requested = {asset_id for asset_id in data.slots if asset_id}
-    if len(requested) != sum(asset_id is not None for asset_id in data.slots):
-        raise HTTPException(422, "同一张旧图片只能选一次")
-    if requested:
-        allowed = set(await assets.db.scalars(select(Asset.id)
-            .join(GeneratedImage, GeneratedImage.asset_id == Asset.id)
-            .join(ContentRun, ContentRun.id == GeneratedImage.workflow_id)
-            .where(Asset.id.in_(requested), Asset.owner_id == assets.owner, Asset.status == "active",
-                   ContentRun.owner_id == assets.owner, (ContentRun.id == root.id) | (ContentRun.root_id == root.id))))
-        if allowed != requested:
-            raise HTTPException(404, "部分图片已不可用")
-    new_count = data.slots.count(None)
-    if new_count:
-        validate_provider_config()
-        get_storage()
+    validate_provider_config()
     earlier = await assets.db.scalars(select(ContentRun.origin).where(ContentRun.root_id == root.id))
     number = 1 + sum((origin or {}).get("kind") == "images" for origin in earlier)
     origin = {"kind": "images", "parent_node": article_node(article.id), "article_id": str(article.id),
-              "slots": [str(asset_id) if asset_id else None for asset_id in data.slots], "title": f"配图方案 {number}"}
-    state = {"entry": "images", "status": "extracting_visuals" if new_count else "completed",
+              "title": f"配图方案 {number}"}
+    state = {"entry": "images", "status": "extracting_visuals",
              "selected_topic": source.state.get("selected_topic") or source.request["topic_direction"]}
-    request = {**source.request, "image_count": new_count} if new_count else source.request
+    request = {**source.request, "image_count": data.image_count}
     branch = make_branch(root, proposed, fingerprint, origin, request, state, state["status"])
-    await save_branch(assets, branch, {**state, "article_content": article.body} if new_count else None)
+    await save_branch(assets, branch, {**state, "article_content": article.body})
     return {"node_id": image_node(branch.id)}
 
 
@@ -480,11 +470,11 @@ async def retry_visuals(workflow_id: UUID, assets: Assets, key: IdempotencyKey):
             ContentArticle.workflow_id == run.id, ContentArticle.version == run.state.get("approved_article_version"),
         ))
     if article is None:
-        raise HTTPException(409, "已审核的文章版本不存在")
+        raise HTTPException(409, "来源文章版本不存在")
     validate_provider_config()
-    get_storage()
     run.state = {**run.state, "entry": "images", "status": "extracting_visuals", "failed_node": "", "error": ""}
-    payload = {**run.state, "workflow_id": str(run.id), "request": run.request, "article_content": article.body}
+    request = {**run.request, "image_count": min(2, run.request.get("image_count", 1))}
+    payload = {**run.state, "workflow_id": str(run.id), "request": request, "article_content": article.body}
     action = await begin_action(assets, run, key, "retry_visuals", {}, "extracting_visuals")
     launch(run.id, action.id, "retry_visuals", payload)
     return view(run)

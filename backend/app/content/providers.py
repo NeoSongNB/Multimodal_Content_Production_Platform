@@ -115,7 +115,7 @@ class ContentLLM:
                 {
                     "role": "system",
                     "content": (
-                        f"逐行提取{image_count}个配图描述，第一个为封面。"
+                        f"根据文章提出{image_count}个可独立使用的视觉方案，每个方案对应一张配图。"
                         "每行一个纯视觉描述，包含场景、色彩、风格。不要编号或图中文字。"
                     ),
                 },

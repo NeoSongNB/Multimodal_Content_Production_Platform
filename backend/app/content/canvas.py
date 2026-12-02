@@ -7,7 +7,7 @@ from sqlalchemy import select
 from .models import ContentAction, ContentArticle, ContentRun, ContentTopicRound, GeneratedImage
 from .runtime import ACTIVE_STATUSES, expire_interrupted
 
-IMAGE_STAGES = {"extracting_visuals", "generating_images", "persisting_assets"}
+IMAGE_STAGES = {"extracting_visuals", "visual_review_pending", "generating_images", "persisting_assets"}
 WRITING_STAGES = {"writing_article", "rewriting_article"}
 TOPIC_STAGES = {"pending", "generating_topics", "regenerating_topics"}
 
@@ -128,19 +128,15 @@ async def read_canvas(db, root):
             if not source:
                 source = next((row.id for row in articles[run.id] if row.version == state.get("approved_article_version")), None)
             plan_id = image_node(run.id)
-            slots = origin.get("slots", [])
-            reused = sum(bool(asset_id) for asset_id in slots)
-            subtitle = f"沿用 {reused} 张 · 新生成 {len(slots) - reused} 张" if slots else state.get("selected_topic")
             nodes.append(dict(id=plan_id, kind="images", run_id=run.id, parent_id=article_node(source) if source else parent,
                               status=run.status, active=True, title=origin.get("title", "原配图"),
-                              subtitle=subtitle, article_id=source))
+                              subtitle=state.get("selected_topic"), article_id=source))
             parent = plan_id
         default_id = parent or default_id
 
     actionable = [node for node in nodes if node["status"] in ACTIVE_STATUSES | {
-        "topic_review_pending", "article_review_pending", "partial_failed", "failed",
+        "topic_review_pending", "article_review_pending", "visual_review_pending", "partial_failed", "failed",
     }]
     return {"nodes": nodes, "default_node": actionable[-1]["id"] if actionable else default_id,
             "running": any(run.status in ACTIVE_STATUSES for run in runs),
-            "title": root.request["topic_direction"], "selected_topic": root.state.get("selected_topic"),
-            "image_count": root.request.get("image_count", 3)}
+            "title": root.request["topic_direction"], "selected_topic": root.state.get("selected_topic")}

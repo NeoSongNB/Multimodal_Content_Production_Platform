@@ -7,6 +7,7 @@ export const contentStatuses = {
   rewriting_article: '正在重写文章',
   article_review_pending: '待审核文章',
   extracting_visuals: '正在提炼视觉要点',
+  visual_review_pending: '待审核视觉方案',
   generating_images: '正在生成配图',
   persisting_assets: '正在归档配图',
   completed: '已完成',
@@ -25,7 +26,6 @@ export interface ContentInput {
   topic_direction: string;
   topic_count: number;
   article_length: { min_words: number; max_words: number };
-  image_count: number;
   target_platform?: string;
   article_tone?: string;
   video_task_id?: string;
@@ -63,7 +63,7 @@ export interface ImageResult {
   image_item_id?: string;
   index: number;
   visual_point?: string;
-  status: 'pending' | 'generating' | 'completed' | 'failed' | 'cancelled';
+  status: 'planned' | 'pending' | 'generating' | 'completed' | 'failed' | 'cancelled';
   error_stage?: string;
   asset_id?: string;
   preview_url?: string;
@@ -97,6 +97,7 @@ export interface ContentService {
   snapshot(id: string, signal?: AbortSignal, scope?: NodeScope): Promise<ContentSnapshot>;
   review(id: string, decision: Review, key: string, onToken: (text: string, version: number) => void, signal: AbortSignal): Promise<void>;
   history(id: string, signal: AbortSignal): Promise<ContentHistory[]>;
+  generateImage(id: string, imageItemId: string, key: string, signal: AbortSignal): Promise<void>;
   retry(id: string, ids: string[], key: string, signal: AbortSignal): Promise<void>;
   retryVisuals(id: string, key: string, signal: AbortSignal): Promise<void>;
   cancel(id: string, key: string, signal: AbortSignal): Promise<void>;
@@ -127,11 +128,4 @@ export interface CanvasState {
   nodes: CanvasNode[];
   default_node?: string;
   running: boolean;
-  image_count: number;
-}
-
-export interface ReusableImage {
-  id: string;
-  title: string;
-  index: number;
 }

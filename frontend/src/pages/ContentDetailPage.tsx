@@ -113,8 +113,7 @@ export default function ContentDetailPage() {
     </header>
     <ContentCanvas nodes={canvas.nodes} selected={node.id} onSelect={item => select(item.id)} />
     {canvasError && <p className="form-error page-error" role="alert">{canvasError}</p>}
-    <ContentNodeDetail key={node.id} rootId={workflowId} node={node} parent={parent}
-      imageCount={canvas.image_count} onSelect={select} onUpdated={onUpdated} />
+    <ContentNodeDetail key={node.id} rootId={workflowId} node={node} parent={parent} onSelect={select} onUpdated={onUpdated} />
   </>;
 }
 
@@ -122,11 +121,10 @@ function canPlanImages(node?: CanvasNode): node is CanvasNode & { article_id: st
   return !!node?.article_id && (node.can_plan_images ?? node.status === 'approved');
 }
 
-function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdated }: {
+function ContentNodeDetail({ rootId, node, parent, onSelect, onUpdated }: {
   rootId: string;
   node: CanvasNode;
   parent?: CanvasNode;
-  imageCount: number;
   onSelect: (id: string) => void;
   onUpdated: (id?: string) => void;
 }) {
@@ -260,7 +258,9 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
   const canCompare = kind === 'article' && parent?.kind === 'article' && !!parent.number;
   const title = run.topic_direction ?? run.request?.topic_direction ?? '图文工作流';
   const canCancel = node.active && (active || topicReview || articleReview || run.status === 'partial_failed' || run.status === 'failed');
-  const canRetry = kind === 'images' && run.failed_node === 'generate_images' && (run.status === 'failed' || run.status === 'partial_failed');
+  const canGenerate = kind === 'images' && run.status === 'visual_review_pending';
+  const canRetry = kind === 'images' && run.failed_node === 'generate_images' &&
+    (canGenerate || run.status === 'failed' || run.status === 'partial_failed');
   const canRetryVisuals = kind === 'images' && run.status === 'failed' && run.failed_node === 'extract_visuals';
   const selectedIsCurrent = topics.some(topic => topic.id === selected);
   const hasReview = (topicReview && Boolean(topicRound)) || (articleReview && Boolean(articleVersion && article));
@@ -316,14 +316,25 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
               {comparisonColumn(article, node)}
             </div> : <ArticleBody text={article.content} /> :
             images.length ? <>
+              {images.some(item => item.status === 'planned') && <p className="muted image-review-help">
+                审核下方视觉方案，点击「生图」只生成该方案对应的一张图，可能消耗生图模型额度。
+              </p>}
               <div className="image-results">{images.map(item => {
                 const id = item.image_item_id ?? item.id;
-                return <div className="result-tile" key={id ?? item.index}>
+                const label = `视觉方案 ${item.index + 1}`;
+                return <div className="result-tile" key={id ?? 'historical:' + item.index}>
                   <ImagePreview item={item} />
-                  <strong>配图 {item.index + 1}</strong>
+                  <strong>{item.reused ? '历史沿用图片' : label}</strong>
                   {item.visual_point && <p>{item.visual_point}</p>}
-                  <span className="muted">{item.status === 'completed' ? (item.asset_id ? item.reused ? '沿用已归档图片' : '已归档' : '素材已不可用') : item.status === 'failed'
-                    ? (item.error_stage === 'storage' ? '归档失败' : item.error_stage === 'download' ? '下载失败' : item.error_stage === 'visuals' ? '配图描述未完成' : '生成失败') : item.status === 'cancelled' ? '已取消' : '处理中'}</span>
+                  <span className="muted">{item.status === 'planned' ? '待审核' : item.status === 'completed'
+                    ? item.asset_id ? '已归档' : '素材已不可用'
+                    : item.status === 'failed' ? item.error_stage === 'storage' ? '归档失败'
+                      : item.error_stage === 'download' ? '下载失败' : '生成失败'
+                    : item.status === 'cancelled' ? '已取消' : '处理中'}</span>
+                  {item.status === 'planned' && id && <button type="button" className="btn-primary"
+                    aria-label={`为${label}生图`} disabled={!canGenerate || Boolean(busy)} onClick={() => {
+                      void runAction('正在提交生图…', 'generate:' + id, (key, signal) => service.generateImage(workflowId, id, key, signal));
+                    }}>生图</button>}
                   {item.status === 'completed' && item.asset_id && <Link className="btn-quiet" to={'/assets/' + item.asset_id}>在素材中心查看</Link>}
                   {canRetry && item.status === 'failed' && id && <button className="btn-quiet" disabled={Boolean(busy)} onClick={() => {
                     void runAction('正在重试配图…', 'retry:' + id, (key, signal) => service.retry(workflowId, [id], key, signal));
@@ -342,15 +353,13 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
             <textarea rows={3} maxLength={2000} value={feedback} disabled={Boolean(busy)}
               onChange={event => setFeedback(event.target.value)} placeholder="说明希望调整的内容" />
           </label>}
-          {planSource && <ContentImagePlan key={planSource.article_id} workflowId={rootId}
-            sourceTitle={planSource.title} defaultCount={imageCount}
-            initialSlots={kind === 'images' ? images.filter(item => item.asset_id).map(item => item.asset_id!) : undefined}
-            busy={Boolean(busy)} onClose={() => setPlanTarget(undefined)} onSave={slots => {
-              void runAction('正在保存配图方案…', JSON.stringify({ articleId: planSource.article_id, slots }), (key, signal) =>
-                contentCanvasApi.imagePlan(rootId, planSource.article_id, slots, key, signal));
+          {planSource && <ContentImagePlan key={planSource.article_id} sourceTitle={planSource.title}
+            busy={Boolean(busy)} onClose={() => setPlanTarget(undefined)} onSubmit={count => {
+              void runAction('正在提交视觉方案提炼…', JSON.stringify({ articleId: planSource.article_id, count }), (key, signal) =>
+                contentCanvasApi.imagePlan(rootId, planSource.article_id, count, key, signal));
             }} />}
         </div>
-        {(hasReview || canRetry || canRetryVisuals || canCancel || canForkTopic || canForkArticle || canPlanImages(planOption)) && <footer className="form-actions">
+        {(hasReview || canRetryVisuals || canCancel || canForkTopic || canForkArticle || canPlanImages(planOption)) && <footer className="form-actions">
           {canForkTopic && number && <button className="btn-primary" disabled={Boolean(busy)} onClick={() => {
             void runAction('正在新建选题分支…', 'topic:' + number, (key, signal) =>
               contentCanvasApi.forkTopic(rootId, workflowId, number, key, signal));
@@ -366,20 +375,13 @@ function ContentNodeDetail({ rootId, node, parent, imageCount, onSelect, onUpdat
             setPlanTarget(undefined); setRejecting(true);
           }}>从此版本续改</button>)}
           {canPlanImages(planOption) && !planSource && !rejecting && <button className="btn-primary" disabled={Boolean(busy)}
-            onClick={() => setPlanTarget(planOption.article_id)}>{kind === 'images' ? '基于此方案重配' : '新建配图方案'}</button>}
+            onClick={() => setPlanTarget(planOption.article_id)}>{kind === 'images' ? '重新提炼视觉方案' : '新建配图方案'}</button>}
           {canRetryVisuals && <button className="btn-primary" disabled={Boolean(busy)} onClick={() => {
             void runAction('正在重试配图描述…', 'retry-visuals', (key, signal) => service.retryVisuals(workflowId, key, signal));
           }}>重试配图描述</button>}
           {canCancel && !rejecting && <button className="btn-quiet" type="button" disabled={Boolean(busy)} onClick={() => {
             if (window.confirm('确认取消当前工作流？')) void runAction('正在取消…', 'cancel', (key, signal) => service.cancel(workflowId, key, signal));
           }}>取消工作流</button>}
-          {canRetry && <button className="btn-primary" disabled={Boolean(busy)} onClick={() => {
-            const ids = images.flatMap(item => {
-              const id = item.image_item_id ?? item.id;
-              return item.status === 'failed' && id ? [id] : [];
-            });
-            void runAction('正在重试…', 'retry:' + ids.join(','), (key, signal) => service.retry(workflowId, ids, key, signal));
-          }}>重试失败配图</button>}
           {hasReview && (rejecting ? <>
             <button className="btn-secondary" disabled={Boolean(busy)} onClick={() => setRejecting(false)}>返回审核</button>
             <button className="btn-primary" disabled={Boolean(busy) || !feedback.trim()} onClick={() => {

@@ -87,14 +87,6 @@ class Candidate(TypedDict):
     title: str
 
 
-class ImageItem(TypedDict, total=False):
-    index: int
-    visual_point: str
-    status: Literal["completed", "failed"]
-    asset_id: str
-    error_stage: Literal["generation", "storage"]
-
-
 class ContentProductionState(TypedDict, total=False):
     workflow_id: str
     request: dict
@@ -111,7 +103,6 @@ class ContentProductionState(TypedDict, total=False):
     article_review_feedback: str
     article_revision_count: int
     visual_points: list[str]
-    image_generation_items: list[ImageItem]
     status: str
     failed_node: str
     error: str
