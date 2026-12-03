@@ -12,12 +12,13 @@ from app.services.analyzer import ClipAnalysisError, ClipAnalyzer
 from app.services.supplemental_clips import supplemental_clips
 from app.services.task_progress import update_task_progress
 from app.services.transcriber import TranscriptionError, get_transcriber
+from app.workers.jobs import retryable_storage_error
 from app.workers.multimodal import run_multimodal_pipeline
 
 logger = logging.getLogger(__name__)
 
 
-async def run_video_pipeline(task_id: str):
+async def run_video_pipeline(task_id: str, *, recovered=False):
     task_uuid = UUID(task_id)
     visible_task = select(Task).where(Task.id == task_uuid, Task.deleted_at.is_(None))
     async with async_session() as db:
@@ -26,7 +27,7 @@ async def run_video_pipeline(task_id: str):
             return
         video_input_id = task.video_input_id
     if video_input_id:
-        await run_multimodal_pipeline(task_uuid)
+        await run_multimodal_pipeline(task_uuid, recovered=recovered)
         return
 
     async with async_session() as db:
@@ -107,6 +108,8 @@ async def run_video_pipeline(task_id: str):
                 db, task, 100, f"已准备 {len(candidates) + len(extra_clips)} 个片段", TaskStatus.completed.value
             )
         except Exception as error:
+            if retryable_storage_error(error):
+                raise
             if isinstance(error, (TranscriptionError, ClipAnalysisError)):
                 failure = str(error)
             logger.exception("Video task failed for %s", task_id)

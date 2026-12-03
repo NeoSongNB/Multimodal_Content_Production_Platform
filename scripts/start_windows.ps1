@@ -191,7 +191,8 @@ function Wait-TcpPort {
 function Start-ServiceHost {
     param(
         [string]$Name,
-        [string]$ScriptName
+        [string]$ScriptName,
+        [string]$Queue
     )
 
     $pidPath = Join-Path $runDir "$Name.pid"
@@ -210,6 +211,10 @@ function Start-ServiceHost {
         "-RepoRoot",
         ('"{0}"' -f $repoRoot)
     ) -join " "
+
+    if ($Queue) {
+        $arguments += " -Queue $Queue"
+    }
 
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = "powershell.exe"
@@ -251,6 +256,8 @@ if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
 Write-Step "Closing existing services..."
 Stop-ManagedProcess -Name "backend"
 Stop-ManagedProcess -Name "frontend"
+Stop-ManagedProcess -Name "worker-video"
+Stop-ManagedProcess -Name "worker-content"
 Stop-PortOwners -Port 8001
 Stop-PortOwners -Port 5173
 Stop-BackendPythonProcesses
@@ -290,6 +297,41 @@ if ($missingFfmpegTools.Count -gt 0) {
 }
 
 try {
+    Push-Location -LiteralPath $backendDir
+    try {
+        & uv sync --locked --inexact
+        if ($LASTEXITCODE -ne 0) { throw "Backend dependency sync failed." }
+        $localBroker = & uv run --no-sync python -c "from app.config import settings; print(settings.celery_broker_url == 'redis://127.0.0.1:6379/0')"
+        if ($LASTEXITCODE -ne 0) { throw "Could not load backend settings." }
+        if ($localBroker -eq "True" -and -not (Test-TcpPort -Address "127.0.0.1" -Port 6379)) {
+            Write-Step "Starting local Redis..."
+            & docker compose -f (Join-Path $repoRoot "docker-compose.yml") up -d --wait redis
+            if ($LASTEXITCODE -ne 0) { throw "Local Redis failed to start." }
+        }
+        & uv run --no-sync python -m alembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Database migration failed." }
+    } finally {
+        Pop-Location
+    }
+
+    Write-Step "Starting workers..."
+    Start-ServiceHost -Name "worker-video" -ScriptName "run_worker.ps1" -Queue "video"
+    Start-ServiceHost -Name "worker-content" -ScriptName "run_worker.ps1" -Queue "content"
+
+    Push-Location -LiteralPath $backendDir
+    try {
+        foreach ($queue in @("video", "content")) {
+            $deadline = (Get-Date).AddSeconds(25)
+            do {
+                & uv run --no-sync python -m celery -A app.workers.celery_app:celery_app inspect --timeout=2 --destination "$queue@project-a" ping
+                if ($LASTEXITCODE -eq 0) { break }
+            } while ((Get-Date) -lt $deadline)
+            if ($LASTEXITCODE -ne 0) { throw "Worker $queue did not respond. Check logs\worker-$queue.err.log" }
+        }
+    } finally {
+        Pop-Location
+    }
+
     Write-Step "Starting backend..."
     Start-ServiceHost -Name "backend" -ScriptName "run_backend.ps1"
 
@@ -314,5 +356,7 @@ try {
     Write-Step "Startup failed. Cleaning up partial processes..."
     Stop-ManagedProcess -Name "backend"
     Stop-ManagedProcess -Name "frontend"
+    Stop-ManagedProcess -Name "worker-video"
+    Stop-ManagedProcess -Name "worker-content"
     throw
 }

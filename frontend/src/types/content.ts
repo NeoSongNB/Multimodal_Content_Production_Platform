@@ -6,6 +6,7 @@ export const contentStatuses = {
   writing_article: '正在撰写文章',
   rewriting_article: '正在重写文章',
   article_review_pending: '待审核文章',
+  approving_article: '正在确认文章审核',
   extracting_visuals: '正在提炼视觉要点',
   visual_review_pending: '待审核视觉方案',
   generating_images: '正在生成配图',
@@ -19,7 +20,7 @@ export const contentStatuses = {
 export type ContentStatus = keyof typeof contentStatuses;
 export const activeContent = new Set<ContentStatus>([
   'pending', 'generating_topics', 'regenerating_topics', 'writing_article', 'rewriting_article',
-  'extracting_visuals', 'generating_images', 'persisting_assets',
+  'approving_article', 'extracting_visuals', 'generating_images', 'persisting_assets',
 ]);
 
 export interface ContentInput {

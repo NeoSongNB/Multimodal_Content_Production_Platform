@@ -14,6 +14,7 @@ from app.models.database import AudioUpload, Clip, Task, TaskStatus, VideoAnalys
 from app.services.analyzer import ClipAnalyzer
 from app.services.task_progress import update_task_progress
 from app.services.transcriber import get_transcriber
+from app.workers.jobs import retryable_storage_error
 from app.services.video_config import get_video_settings
 from app.services.video_context import evidence_batches, fuse_video_context, source_transcript
 from app.services.video_providers import StageError, read_frame_text, understand_frames
@@ -37,7 +38,7 @@ def milliseconds(start):
 
 
 class AnalysisRun:
-    def __init__(self, task, frames, audio_path, video_input):
+    def __init__(self, task, frames, audio_path, video_input, *, recovered=False):
         self.task_id = task.id
         self.attempt = task.attempt_count
         self.created_at = task.created_at
@@ -45,6 +46,7 @@ class AnalysisRun:
         self.frames = frames
         self.audio_path = audio_path
         self.video_input = video_input
+        self.recovered = recovered
         self.cfg = get_video_settings()
         self.progress_lock = asyncio.Lock()
         self.work = {"asr": 0.0, "visual": 0.0}
@@ -85,8 +87,10 @@ class AnalysisRun:
         async with async_session() as db:
             await self.active_task(db)
             row = await db.get(VideoAnalysisUnit, primary)
-            if row and row.fingerprint == digest and row.status in REUSABLE:
-                return row.status, row.result or {}, row.usage, None
+            if row and row.fingerprint == digest and (
+                row.status in REUSABLE or (self.recovered and row.status == "failed")
+            ):
+                return row.status, row.result or {}, row.usage, row.error_code
             if row is None:
                 row = VideoAnalysisUnit(task_id=self.task_id, stage=stage, unit_key=key, attempts=0)
                 db.add(row)
@@ -382,7 +386,7 @@ def summarize_units(units):
     return summaries
 
 
-async def run_multimodal_pipeline(task_id: UUID):
+async def run_multimodal_pipeline(task_id: UUID, *, recovered=False):
     async with async_session() as db:
         task = await db.get(Task, task_id)
         if task is None or task.deleted_at is not None:
@@ -392,12 +396,14 @@ async def run_multimodal_pipeline(task_id: UUID):
         frames = list(await db.scalars(select(VideoFrame).where(
             VideoFrame.input_id == data.id,
         ).order_by(VideoFrame.timestamp_ms)))
-        run = AnalysisRun(task, frames, audio.storage_path if audio else None, data)
+        run = AnalysisRun(task, frames, audio.storage_path if audio else None, data, recovered=recovered)
     try:
         await run.execute()
     except AttemptEnded:
         return
-    except Exception:
+    except Exception as error:
+        if retryable_storage_error(error):
+            raise
         async with async_session() as db:
             try:
                 task = await run.active_task(db)

@@ -10,6 +10,7 @@ import pytest_asyncio
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api import content as content_api
 from app.assets import service
 from app.assets.models import Asset, AssetUpload, now
 from app.assets.storage import get_storage
@@ -18,6 +19,8 @@ from app.content import asset_output, runtime
 from app.db import Base, get_db
 from app.main import app
 from app.models.database import Clip, Task, User
+from app.workers import delivery
+from app.workers.jobs import WorkerJob
 
 PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGMMcj3AgA0wYRUdtBIAD/MBZzwhYEcAAAAASUVORK5CYII=")
 MP4 = bytes.fromhex("00000018667479706d703432000000006d7034326d703431")
@@ -43,7 +46,7 @@ async def env(tmp_path, monkeypatch):
             yield session
 
     monkeypatch.setitem(app.dependency_overrides, get_db, db)
-    for module in (service, runtime, asset_output):
+    for module in (service, runtime, asset_output, content_api, delivery):
         monkeypatch.setattr(module, "async_session", sessions)
     monkeypatch.setattr(settings, "database_url", url)
     monkeypatch.setattr(settings, "auth_secret", uuid4().hex)
@@ -51,9 +54,24 @@ async def env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(settings, "content_mock", True)
     get_storage.cache_clear()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        yield client, sessions, postgres
-    await runtime.stop_jobs()
+    stop_worker = asyncio.Event()
+
+    async def consume_test_jobs():
+        while not stop_worker.is_set():
+            async with sessions() as db:
+                ids = (await db.scalars(select(WorkerJob.id).where(WorkerJob.state == "queued"))).all()
+            for job_id in ids:
+                if claimed := await delivery.claim_job(job_id):
+                    await delivery.run_claimed(claimed)
+            await asyncio.sleep(0.01)
+
+    worker = asyncio.create_task(consume_test_jobs())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client, sessions, postgres
+    finally:
+        stop_worker.set()
+        await asyncio.wait_for(worker, timeout=4)
     get_storage.cache_clear()
     await engine.dispose()
     if admin:
@@ -239,6 +257,7 @@ async def advance_to_article(client, owner, payload):
 async def start_visual_plan(client, owner, url, article, count):
     approval = {"stage": "article_review", "action": "approve", "data": {"article_version": article["article_version"]}}
     assert (await client.post(url + "/resume", headers={**owner, "Idempotency-Key": "approve"}, json=approval)).status_code == 202
+    await wait_status(client, owner, url, "completed")
     response = await client.post(url + "/image-plans", headers={**owner, "Idempotency-Key": "extract"},
                                  json={"article_id": article["article_id"], "image_count": count})
     assert response.status_code == 202, response.text
@@ -322,7 +341,16 @@ async def test_content_reference_partial_archive_retry_and_cancellation(env, mon
     await asyncio.wait_for(reached.wait(), timeout=4)
     assert (await client.delete(image_url, headers=owner)).json()["status"] == "cancelled"
     continue_generation.set()
-    await asyncio.gather(*list(runtime.jobs.values()))
+    async with asyncio.timeout(4):
+        while True:
+            async with sessions() as db:
+                job_state = await db.scalar(select(WorkerJob.state).where(
+                    WorkerJob.target_id == UUID(image_url.rsplit("/", 1)[-1]),
+                    WorkerJob.operation == "render_images",
+                ))
+            if job_state == "cancelled":
+                break
+            await asyncio.sleep(0.01)
     items = (await client.get(image_url + "/outputs", headers=owner)).json()["image_generation_items"]
     assert len(items) == 1 and items[0]["status"] == "cancelled" and "asset_id" not in items[0]
     async with sessions() as db:

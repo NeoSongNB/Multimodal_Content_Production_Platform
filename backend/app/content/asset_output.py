@@ -14,6 +14,7 @@ from app.assets.service import AssetService, object_key, sniff_mime
 from app.assets.storage import MIME_EXTENSIONS, get_storage, storage_call
 from app.config import settings
 from app.db import async_session
+from app.workers.jobs import retryable_storage_error
 from .models import ContentArticle, ContentRun, GeneratedImage
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,13 @@ class ImageOutput:
         self.parallel = asyncio.Semaphore(3)
 
     async def process(self, items, provider, store_image):
-        return await asyncio.gather(*(self.process_one(item, provider, store_image) for item in items))
+        results = await asyncio.gather(
+            *(self.process_one(item, provider, store_image) for item in items), return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
 
     async def process_one(self, previous, provider, store_image):
         if previous.asset_id:
@@ -109,6 +116,8 @@ class ImageOutput:
         except ExecutionEnded:
             return {**stored_image(previous), "status": "failed"}
         except Exception as error:
+            if retryable_storage_error(error):
+                raise
             logger.warning("Content %s image %s %s failed (%s)", self.run_id, previous.id, stage, type(error).__name__)
             async with async_session() as db:
                 try:

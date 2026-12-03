@@ -37,12 +37,12 @@ flowchart TD
 ```
 
 1. **抽音频。** 浏览器用 FFmpeg.wasm 将本地文件挂载到 WORKERFS，提取 16 kHz、单声道 MP3。工作台上传音频作为分析输入。
-2. **排队执行。** FastAPI 保存音频并把任务写入 PostgreSQL。进程内的 asyncio Worker 领取最早的待处理任务，同时推进不同视频。
+2. **排队执行。** FastAPI 保存音频，在 PostgreSQL 同一事务写入任务和投递记录，返回任务 ID。后台投递器将任务发送到 Redis 视频队列，由独立 Worker 执行。
 3. **分析片段。** 豆包语音或 Groq Whisper 返回带时间戳的转录结果。文字模型根据转录内容分批推荐可独立观看的片段，去重后产出起止时间、标题、摘要和推荐评分。转录保存在任务详情中，可在分析期间或分析失败后查看。
 4. **查看结果。** 前端通过 SSE 订阅进度。任务完成后展示 Clip Plans，用户可以选择片段并编辑标题、标签。
 5. **导出成片。** 用户重新选择本地原视频。公开版通过 FFmpeg.wasm 裁切并下载 ZIP，ZIP 内含 MP4。本地升级版将按所选片段导出，单段直接下载 MP4，多段打包 ZIP。
 
-**调度与恢复** · `WORKER_CONCURRENCY` 默认 10，控制单进程内任务并发。`asyncio.Lock` 将领取任务的查找、更新和提交串行化。单个任务顺序执行转录、分析和写入，长音频分段与文本分批仍逐批处理。服务重启会将中断任务重新排队，失败任务可从工作台发起重试。
+**调度与恢复** · 视频和图文 Worker 各自订阅对应队列。投递失败会补投，重复消息由数据库锁和执行编号去重，工作台保留手动重试入口。
 
 **公开版 API**
 
@@ -77,7 +77,7 @@ flowchart TD
 | 生图与交付 | 审核通过后默认并行生成 3 张图。成功图片上传 TOS 并建立素材记录，部分失败时保留成功项，重试继续处理失败项。 |
 | 状态与持久化 | PostgreSQL 业务表保存选题、文章版本、审核记录和逐图结果。LangGraph Checkpoint 持久化图执行状态，支持按线程恢复。 |
 
-两条工作流各自管理状态和重试。图文链路由 API 驱动，视频链路由数据库任务 Worker 驱动。
+两条工作流各自管理状态和重试。图文 Worker 在 LangGraph 审核点释放执行槽，审核通过或驳回后由新任务恢复工作流。
 
 ## 素材中心与 RAG
 
@@ -90,9 +90,9 @@ flowchart TD
 | --- | --- | --- |
 | 前端 | React 19 · TypeScript 6 · Vite 8 · Tailwind CSS | 视频工作台、任务详情、片段预览与导出交互 |
 | 客户端媒体 | FFmpeg.wasm · WORKERFS · fflate | 读取本地视频、抽取 MP3、裁切 MP4、打包 ZIP |
-| API 与调度 | Python 3.11+ · FastAPI · Uvicorn · asyncio · SSE | 上传和任务 API、后台任务领取、处理进度推送 |
+| API 与调度 | Python 3.11+ · FastAPI · Celery · Redis · SSE | 接收任务，投递到独立视频、图文队列，推送进度 |
 | 模型与音频 | 火山方舟 · 豆包语音 · 可兼容 Groq Whisper 和 DeepSeek · FFmpeg / ffprobe | 语音转录、文本分析和切点建议，服务端长音频分段和时长探测 |
-| 业务数据库 | PostgreSQL 16 · SQLAlchemy 2 · asyncpg · Alembic | 持久化任务和分析结果、待处理任务查询、迁移 |
+| 业务数据库 | PostgreSQL 16 · SQLAlchemy 2 · asyncpg · Alembic | 任务、待投递记录、进度、分析结果和工作流检查点 |
 | 图文编排（设计） | LangGraph · LangChain · AsyncPostgresSaver | 编排选题与写作节点，持久化审核中断并恢复 |
 | 对象存储与检索（规划） | 火山引擎 TOS · Embedding · pgvector | 文件归档、文本向量索引和权限范围内的相似度检索 |
 
@@ -100,12 +100,12 @@ flowchart TD
 
 运行项目 A 工作台需要 Docker Compose、Python 3.11+、[uv](https://docs.astral.sh/uv/)、Node.js 20.19+（20.x）或 22.12+、FFmpeg / ffprobe，以及选定模型供应商的 API Key。
 
-**1. 启动数据库**
+**1. 启动 PostgreSQL 和 Redis**
 
 ```sh
 git clone https://github.com/NeoSongNB/Multimodal_Content_Production_Platform.git
 cd Multimodal_Content_Production_Platform
-docker compose up -d postgres
+docker compose up -d postgres redis
 ```
 
 **2. 配置并启动后端**
@@ -119,7 +119,18 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --port 8001
 ```
 
-豆包录音文件识别标准版 2.0 使用 `ASR_PROVIDER=volcengine`、`VOLC_ASR_MODE=standard` 和同一豆包语音项目的 `VOLC_ASR_API_KEY`。后端将待转写音频暂存到配置了 `TOS_*` 的私有桶，由标准版通过短时效的 HTTPS 签名 URL 读取。后端提交后按同一任务 ID 查询带时间戳的结果，并在结束时清理暂存对象。素材中心可以继续使用 `ASSET_STORAGE=local`。TOS Endpoint 需可由豆包语音访问，桶的服务凭据需允许读写和删除 `asr-staging/` 前缀。在该前缀设置一天的生命周期，以回收进程中断时的残留文件。进程重启后，有已保存转写的任务从片段分析继续，转写中断的任务需要手动确认后重试。已有极速版权限可使用 `VOLC_ASR_MODE=flash`。 [标准版接口](https://docs.volcengine.com/docs/doubao-voice/task-submission-http-1?lang=zh)
+从同一个 `backend` 目录在两个终端分别启动视频和图文 Worker。`-c` 可以为两个队列独立配置。Windows 也可以在仓库根目录运行 `start_windows.bat`，它会启动本地 Redis、API、前端和两个 Worker。
+
+```sh
+uv run celery -A app.workers.celery_app:celery_app worker -Q video --pool=threads -c 2 -n video@%h -l info
+uv run celery -A app.workers.celery_app:celery_app worker -Q content --pool=threads -c 2 -n content@%h -l info
+```
+
+API 在同一 PostgreSQL 事务保存业务状态和待投递记录，并返回任务 ID。Redis 恢复后自动补投，Worker 用数据库锁和执行编号处理重复消息。视频 SSE 读取持久化进度，图文审核的草稿 SSE 可通过同一幂等键重新读取。LangGraph 在审核点保存检查点并结束本次任务，后续审核将恢复请求重新入队。
+
+Worker 意外退出后，投递器重新发送到期的任务。视频多模态阶段复用已保存的证据，图文可补写已到达审核点或结束的检查点。数据库临时故障和超时最多尝试三次，若供应商可能已收到请求且没有持久化结果，则保留现有产物并要求人工确认。升级迁移会补投旧的待处理视频任务。迁移前先停止旧版 API 领取新任务，并等待正在处理的任务结束。多机运行时，API 和 Worker 连接相同的 PostgreSQL 和 Redis，并在同一路径挂载持久化存储，供音频、关键帧和配图暂存使用。
+
+豆包录音文件识别标准版 2.0 使用 `ASR_PROVIDER=volcengine`、`VOLC_ASR_MODE=standard` 和同一豆包语音项目的 `VOLC_ASR_API_KEY`。后端将待转写音频暂存到配置了 `TOS_*` 的私有桶，由标准版通过短时效的 HTTPS 签名 URL 读取。后端提交后按同一任务 ID 查询带时间戳的结果，并在结束时清理暂存对象。素材中心可以继续使用 `ASSET_STORAGE=local`。TOS Endpoint 需可由豆包语音访问，桶的服务凭据需允许读写和删除 `asr-staging/` 前缀。在该前缀设置一天的生命周期，以回收进程中断时的残留文件。手动重试可复用已经保存的转写。转写中断且没有保存结果时，先确认供应商任务状态。已有极速版权限可使用 `VOLC_ASR_MODE=flash`。 [标准版接口](https://docs.volcengine.com/docs/doubao-voice/task-submission-http-1?lang=zh)
 
 使用真实图文模型时设置 `CONTENT_MOCK=false`。本地验证素材和图文时可选择 `ASSET_STORAGE=local`，也可用 `CONTENT_MOCK=true` 跑离线流程。部署时设 `ASSET_STORAGE=tos` 并填写 `TOS_*`，使用私有 Bucket。Bucket CORS 允许工作台来源的 PUT、GET、HEAD 和签名请求头（包括 `Content-Type`），同时验证 Range 和下载文件名。为 `staging/` 配置过期回收策略。`STORAGE_DIR` 需持久化，供配图归档重试读取暂存文件。
 
@@ -145,13 +156,13 @@ npm run dev
 | --- | --- |
 | [frontend/src](frontend/src) | 视频工作台、音频抽取、SSE 订阅和浏览器切片 |
 | [backend/app/api](backend/app/api) · [backend/app/workers](backend/app/workers) | FastAPI 路由和 ASR → LLM 分析 Pipeline |
-| [任务调度器](backend/app/services/task_runner.py) | PostgreSQL 轮询、并发领取和中断恢复 |
+| [队列投递与领取](backend/app/workers) | PostgreSQL 持久化投递、Celery 队列、幂等领取与恢复 |
 | [项目概览](docs/overview.md) · [后端架构](docs/architecture.md) · [前端设计](docs/frontend-design.md) | 整体设计、页面、接口与模块边界 |
 | [视频裁切](docs/video-workflow.md) · [图文工作清单](docs/content-workflow.md) · [素材中心](docs/asset-center.md) | 三条链路的接入方案与验收 |
 
 ## 多模态视频裁切
 
-视频任务默认分析语音与画面，可切换为仅语音或仅画面。浏览器用 WORKERFS 读取本地源视频，上传所选范围的 MP3 和 JPEG 关键帧。PostgreSQL Worker 并行处理 ASR 与 OCR/VLM，根据源时间轴证据推荐片段。原视频继续用于浏览器裁切，成品可下载为 MP4 或 ZIP，也可保存到素材中心。
+视频任务默认分析语音与画面，可切换为仅语音或仅画面。浏览器用 WORKERFS 读取本地源视频，上传所选范围的 MP3 和 JPEG 关键帧。视频 Worker 并行处理 ASR 与 OCR/VLM，根据源时间轴证据推荐片段。原视频继续用于浏览器裁切，成品可下载为 MP4 或 ZIP，也可保存到素材中心。
 
 视频模型设置可用环境变量，或填入 `backend/.env.video.local`。变量见 [配置示例](backend/.env.example)。使用 `VIDEO_VLM_PROVIDER=ark` 时，为 `VIDEO_VLM_MODEL` 填入已开通图片理解的模型或接入点 ID。VLM 优先使用 `VIDEO_VLM_API_KEY`，也可沿用已有方舟密钥。OCR 默认调用 Tesseract，需要安装所配置语言的数据文件。纯离线联调用 `VIDEO_VLM_PROVIDER=mock`、`VIDEO_OCR_PROVIDER=mock` 和 `VIDEO_RECOMMEND_PROVIDER=mock`。如需用空语音模拟纯音乐，再启用 `VIDEO_ASR_MOCK=true`。
 

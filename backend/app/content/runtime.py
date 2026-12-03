@@ -3,7 +3,7 @@
 import asyncio
 import base64
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import timedelta
 from uuid import UUID
 
@@ -18,21 +18,21 @@ from app.assets.models import now
 from app.config import settings
 from app.db import async_session
 from app.services.text_client import open_text_client
-from .asset_output import ExecutionEnded, ImageOutput, active_run, historical_reused_images
+from app.workers.jobs import WorkerEvent, WorkerJob
+from .asset_output import ExecutionEnded, ImageOutput, active_run, historical_reused_images, spool_path
 from .checkpoints import postgres_saver, setup_saver
 from .models import ContentArticle, ContentRun, ContentTopicRound, GeneratedImage
 from .providers import ContentLLM, ImageService, ModelResult
 from .workflow import build_content_graph
 
 logger = logging.getLogger(__name__)
-jobs = {}
 memory_checkpointer = InMemorySaver()
 setup_lock = asyncio.Lock()
 checkpoints_ready = False
 RUN_TIMEOUT = 300
 ACTIVE_STATUSES = {
     "pending", "generating_topics", "regenerating_topics", "writing_article", "rewriting_article",
-    "extracting_visuals", "generating_images", "persisting_assets",
+    "approving_article", "extracting_visuals", "generating_images", "persisting_assets",
 }
 
 
@@ -175,6 +175,8 @@ async def expire_interrupted(db, run):
     if run.execution_started_at and run.status in ACTIVE_STATUSES and (
         run.execution_started_at < now() - timedelta(seconds=RUN_TIMEOUT + 60)
     ):
+        if await db.get(WorkerJob, run.execution_id) is not None:
+            return
         try:
             await emit_failure(run.id, run.execution_id)
         except ExecutionEnded:
@@ -182,50 +184,90 @@ async def expire_interrupted(db, run):
         await db.refresh(run)
 
 
-async def execute(run_id, execution_id, kind, payload, events):
-    result_error = None
-    try:
-        async with asyncio.timeout(RUN_TIMEOUT):
-            if kind == "render_images":
-                async with open_content_image() as images:
-                    await render_images(run_id, execution_id, payload, images)
-            else:
-                async with open_content_text() as llm, open_checkpointer() as saver:
-                    graph = build_content_graph(llm, saver)
-                    config = {"configurable": {"thread_id": str(run_id)}}
-                    if kind == "create":
-                        graph_input = {"workflow_id": str(run_id), "request": payload}
-                    elif kind in {"fork", "retry_visuals"}:
-                        graph_input = payload
-                    elif kind == "seed_topic_review":
-                        await graph.ainvoke(payload["seed"], config)
-                        graph_input = Command(resume=payload["review"])
-                    else:
-                        graph_input = Command(resume=payload)
-                    async for event in graph.astream(graph_input, config, stream_mode="custom"):
-                        if events is not None and not events.full():
-                            events.put_nowait(event)
-                    snapshot = await graph.aget_state(config, subgraphs=True)
-                    values = dict(snapshot.values)
-                    # At the first review the candidates still live inside the topic subgraph.
-                    for task in snapshot.tasks:
-                        if task.interrupts and hasattr(task.state, "values"):
-                            values.update(task.state.values)
-                    await save_state(run_id, execution_id, values)
-    except ExecutionEnded:
-        result_error = "工作流已取消"
-    except Exception as error:
-        logger.warning("Content execution %s stopped (%s)", run_id, type(error).__name__)
-        result_error = "执行中断，请查看工作流详情"
-        try:
-            await emit_failure(run_id, execution_id)
-        except ExecutionEnded:
-            pass
-    finally:
-        if events is not None:
-            if events.full():
-                events.get_nowait()
-            events.put_nowait({"type": "error", "data": {"message": result_error}} if result_error else {"type": "done"})
+async def persist_graph(graph, config, run_id, execution_id):
+    snapshot = await graph.aget_state(config, subgraphs=True)
+    values = dict(snapshot.values)
+    # The first review keeps its candidates inside the topic subgraph.
+    for task in snapshot.tasks:
+        if task.interrupts and hasattr(task.state, "values"):
+            values.update(task.state.values)
+    await save_state(run_id, execution_id, values)
+    return values["status"]
+
+
+async def flush_events(execution_id, batch):
+    if batch:
+        async with async_session() as db:
+            db.add_all(WorkerEvent(job_id=execution_id, event=event) for event in batch)
+            await db.commit()
+        batch.clear()
+
+
+async def execute_graph(graph, saver, run_id, execution_id, kind, payload, recovered):
+    config = {"configurable": {"thread_id": str(run_id)}, "metadata": {"queue_job_id": str(execution_id)}}
+    checkpoint = await saver.aget_tuple(config) if recovered else None
+    recorded_job = (checkpoint.metadata or {}).get("queue_job_id") if checkpoint else None
+    input_started = recorded_job == str(execution_id)
+    seed_id = f"seed:{execution_id}"
+    safe_to_repeat = settings.content_mock or kind == "approve_article"
+    if input_started:
+        snapshot = await graph.aget_state(config, subgraphs=True)
+        if snapshot.interrupts or not snapshot.next:
+            return await persist_graph(graph, config, run_id, execution_id)
+        if not safe_to_repeat:
+            return None
+        async with async_session() as db:
+            if await db.scalar(select(WorkerEvent.id).where(WorkerEvent.job_id == execution_id).limit(1)):
+                return None
+        graph_input = None
+    elif recovered and not safe_to_repeat and recorded_job != seed_id:
+        # A provider request without a durable result may already have been billed.
+        return None
+    elif kind == "create":
+        graph_input = {"workflow_id": str(run_id), "request": payload}
+    elif kind in {"fork", "retry_visuals"}:
+        graph_input = payload
+    elif kind == "seed_topic_review":
+        if recorded_job != seed_id:
+            await graph.ainvoke(payload["seed"], {**config, "metadata": {"queue_job_id": seed_id}})
+        graph_input = Command(resume=payload["review"])
+    else:
+        graph_input = Command(resume=payload)
+
+    # Only the review stream consumes article tokens. Persist them in small batches
+    # so a reconnect or a different API instance can read the same execution.
+    batch = []
+    last_flush = 0.0
+    loop = asyncio.get_running_loop()
+    async for event in graph.astream(graph_input, config, stream_mode="custom", durability="sync"):
+        if kind in {"review", "seed_topic_review"}:
+            batch.append(event)
+            if len(batch) >= 20 or loop.time() - last_flush >= 0.15:
+                await flush_events(execution_id, batch)
+                last_flush = loop.time()
+    await flush_events(execution_id, batch)
+    return await persist_graph(graph, config, run_id, execution_id)
+
+
+async def execute(run_id, execution_id, kind, payload, *, recovered=False):
+    async with async_session() as db:
+        await active_run(db, run_id, execution_id, lock=False)
+
+    async with asyncio.timeout(RUN_TIMEOUT):
+        if kind == "render_images":
+            async with open_content_image() as images:
+                status = await render_images(run_id, execution_id, [UUID(value) for value in payload["ids"]],
+                                             images, recovered=recovered)
+        else:
+            provider = nullcontext() if kind == "approve_article" else open_content_text()
+            async with provider as llm, open_checkpointer() as saver:
+                status = await execute_graph(build_content_graph(llm, saver), saver, run_id, execution_id,
+                                             kind, payload, recovered)
+    if status is None:
+        await emit_failure(run_id, execution_id)
+    if status in {None, "failed", "partial_failed"}:
+        return "failed", "执行中断，请查看工作流详情"
+    return "done", None
 
 
 async def image_run_result(db, run):
@@ -239,16 +281,24 @@ async def image_run_result(db, run):
     return ("partial_failed" if successes or historical_reused_images(run) else "failed"), failed
 
 
-async def render_images(run_id, execution_id, ids, images):
+async def render_images(run_id, execution_id, ids, images, *, recovered=False):
     async with async_session() as db:
-        run = await active_run(db, run_id, execution_id, lock=False)
+        run = await active_run(db, run_id, execution_id, lock=recovered)
         items = (await db.scalars(select(GeneratedImage).where(
             GeneratedImage.workflow_id == run_id, GeneratedImage.asset_id.is_(None),
-            GeneratedImage.id.in_(ids), GeneratedImage.status == "pending",
+            GeneratedImage.id.in_(ids), GeneratedImage.status.in_(("pending", "generating")),
         ))).all()
         previous = run.state
+        resumable = []
+        for item in items:
+            if item.status == "pending" or item.object_key or spool_path(item.id).is_file() or settings.content_mock:
+                resumable.append(item)
+            else:
+                # An interrupted paid generation without a local artifact needs review.
+                item.status, item.error_stage = "failed", "generation"
+        await db.commit()
     output = ImageOutput(run_id, execution_id)
-    await output.process(items, images, output.store_image)
+    await output.process(resumable, images, output.store_image)
     async with async_session() as db:
         run = await active_run(db, run_id, execution_id, lock=False)
         status, has_failures = await image_run_result(db, run)
@@ -256,23 +306,4 @@ async def render_images(run_id, execution_id, ids, images):
         **previous, "status": status, "failed_node": "generate_images" if has_failures else "",
         "error": "部分或全部配图未完成" if has_failures else "",
     })
-
-
-def launch(run_id, execution_id, kind, payload, events=None):
-    task = asyncio.create_task(execute(run_id, execution_id, kind, payload, events))
-    jobs[execution_id] = task
-
-    def finished(result):
-        jobs.pop(execution_id, None)
-        if not result.cancelled() and result.exception() is not None:
-            logger.error("Content job %s failed to persist (%s)", run_id, type(result.exception()).__name__)
-
-    task.add_done_callback(finished)
-
-
-async def stop_jobs():
-    active = list(jobs.values())
-    for task in active:
-        task.cancel()
-    if active:
-        await asyncio.gather(*active, return_exceptions=True)
+    return status

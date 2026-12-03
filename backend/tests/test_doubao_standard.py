@@ -8,7 +8,8 @@ import httpx
 import pytest
 
 from app.models.database import TaskStatus
-from app.services import task_runner, transcriber
+from app.services import transcriber
+from app.workers import delivery
 
 
 class MemoryAudioStorage:
@@ -122,24 +123,24 @@ async def test_standard_query_timeout_does_not_resubmit(standard_mode, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_standard_recovery_keeps_transcript_and_stops_incomplete_recognition(standard_mode, monkeypatch):
-    partial = SimpleNamespace(status=TaskStatus.transcribing.value, transcript_json=None, progress=15)
-    transcript = [{"start": 0.1, "end": 1.5, "text": "示例"}]
-    analyzed = SimpleNamespace(status=TaskStatus.analyzing.value, transcript_json=transcript, progress=60)
+async def test_worker_recovery_does_not_resubmit_uncertain_standard_asr(standard_mode, monkeypatch):
+    partial = SimpleNamespace(
+        status=TaskStatus.transcribing.value, video_input_id=None, deleted_at=None,
+    )
     commits = []
 
-    async def execute(_query):
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [partial, analyzed]))
+    async def get(*args, **kwargs):
+        return partial
 
     async def commit():
         commits.append(True)
 
     @asynccontextmanager
     async def session():
-        yield SimpleNamespace(execute=execute, commit=commit)
+        yield SimpleNamespace(get=get, commit=commit)
 
-    monkeypatch.setattr(task_runner, "async_session", session)
-    await task_runner._reset_interrupted_tasks()
-    assert partial.status == TaskStatus.failed.value and "手动重试" in partial.error_message
-    assert analyzed.status == TaskStatus.pending.value and analyzed.transcript_json == transcript
+    monkeypatch.setattr(delivery, "async_session", session)
+    state, error = await delivery.video_result(SimpleNamespace(queue="video", target_id="task", attempts=2))
+    assert state == TaskStatus.failed.value and error
+    assert partial.status == TaskStatus.failed.value and partial.error_message == error
     assert commits == [True]

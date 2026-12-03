@@ -20,6 +20,7 @@ from app.db import async_session, get_db
 from app.models.database import AudioUpload, Clip, Task, VideoAnalysisInput, VideoFrame
 from app.models.schemas import ClipResponse, TaskListItem, TaskResponse
 from app.services.supplemental_clips import is_cuttable_clip, supplemental_clips, supplemental_ranges
+from app.workers.jobs import enqueue_video
 
 router = APIRouter(prefix="/api/v1/video-tasks", tags=["video-tasks"])
 ACTIVE = {"pending", "processing", "transcribing", "analyzing", "saving_results"}
@@ -116,6 +117,8 @@ async def create_task(data: VideoTaskCreate, owner: UUID = Depends(current_owner
             video_context={"schema_version": 1, "coverage": video_input.coverage, "timeline_segments": []},
         )
         db.add(task)
+        await db.flush()
+        enqueue_video(db, task)
         await db.commit()
         return task_created(task)
 
@@ -138,6 +141,8 @@ async def create_task(data: VideoTaskCreate, owner: UUID = Depends(current_owner
         raise HTTPException(409, "音频已过期或不可用，请重新上传")
     task = Task(owner_id=owner, audio_upload_id=upload.id, source_path=upload.storage_path, **supplied)
     db.add(task)
+    await db.flush()
+    enqueue_video(db, task)
     await db.commit()
     return task_created(task)
 
@@ -279,6 +284,7 @@ async def retry_task(task_id: UUID, owner: UUID = Depends(current_owner), db=Dep
         if upload is None or not Path(upload.storage_path).is_file():
             raise HTTPException(409, "音频不可用，请重新上传并创建任务")
     reset_task_for_retry(task)
+    enqueue_video(db, task)
     await db.commit()
     return task_detail(task)
 

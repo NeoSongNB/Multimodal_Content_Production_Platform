@@ -8,7 +8,7 @@
 | --- | --- |
 | 浏览器 | `UploadPage → FileUploader → audioExtractor` 使用 WORKERFS 抽取 16 kHz 单声道 MP3。片段详情用本地原视频，经 FFmpeg.wasm 导出 MP4 或 ZIP。 |
 | HTTP | 已注册 `/api/v1/uploads/audio`、`/api/v1/video-tasks` 和任务 `/events`。现有创建按音频记录锁和同一用户检查重发。 |
-| 调度 | PostgreSQL 待处理队列，进程内 asyncio Worker，领取用行锁及进程锁。重启对可能已经提交的标准 ASR 要求人工确认。 |
+| 调度 | PostgreSQL 原子保存任务和投递记录，经 Redis 视频队列分发给 Celery Worker。执行编号和 PostgreSQL 锁防止重复执行，中断的付费请求无持久化结果时需要人工确认。 |
 | 分析 | `pipeline.py` 转录为空时退出，现有 `ClipAnalyzer.analyze` 处理长转录及合并，Clip Plans 与完成态一同提交。 |
 | 归档 | 先由浏览器裁切，再由用户选择成片上传，沿用 Asset 上传会话和 task/clip 来源。图文可读取授权 Clip。 |
 | 数据 | Alembic 基线 `c96d83048dd1`。Task 音频外键已可空，`source_path` 原来必填。 |
@@ -23,7 +23,7 @@ flowchart LR
   F --> V[场景与定时采样 / PTS / dHash]
   A --> U[私有分析输入会话]
   V --> U
-  U --> W[PostgreSQL Worker]
+  U --> W[Celery 视频 Worker]
   W --> S[ASR]
   W --> P[OCR 和视觉模型]
   S --> X[来源时间轴]

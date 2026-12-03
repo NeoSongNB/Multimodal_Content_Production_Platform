@@ -29,7 +29,8 @@ def article_review_pending(run, version):
 
 
 def article_can_plan_images(run, version, reviewed=False):
-    return not article_review_pending(run, version) and (
+    awaiting_approval = version == run.state.get("article_version") and run.status == "approving_article"
+    return not (article_review_pending(run, version) or awaiting_approval) and (
         reviewed or version == run.state.get("approved_article_version")
         or version < (run.state.get("article_version") or 0)
     )
@@ -100,16 +101,18 @@ async def read_canvas(db, root):
 
         for article in articles[run.id]:
             current = article_review_pending(run, article.version)
+            approving = run.status == "approving_article" and article.version == state.get("article_version")
             accepted = (article.version in approved[run.id]["article_review"]
                         or article.version == state.get("approved_article_version"))
             number = article.display_version or article.version
             node_id = article_node(article.id)
+            status = run.status if current or approving else "approved" if accepted else "saved"
             nodes.append(dict(id=node_id, kind="article", run_id=run.id, parent_id=parent,
                               article_id=article.id, number=article.version, version=number,
-                              status="article_review_pending" if current else "approved" if accepted else "saved",
+                              status=status,
                               can_plan_images=article_can_plan_images(
                                   run, article.version, article.version in reviewed_articles[run.id]),
-                              active=current, title=f"文章 V{number}", subtitle=state.get("selected_topic"),
+                              active=current or approving, title=f"文章 V{number}", subtitle=state.get("selected_topic"),
                               feedback=origin.get("feedback") if article.version == 1 else None))
             parent = node_id
 

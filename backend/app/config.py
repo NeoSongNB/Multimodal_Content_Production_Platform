@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import dotenv_values
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -77,7 +77,8 @@ class Settings(BaseSettings):
     # Worker 后台协程池大小：同一时刻最多并行处理的任务数
     # 纯前端 FFmpeg 架构下服务端只做 ASR + LLM（纯网络 I/O），无 CPU 抢核
     # 真正瓶颈是 Groq / DeepSeek 的 RPM 限制，可放心调高
-    worker_concurrency: int = 10
+    celery_broker_url: str = "redis://127.0.0.1:6379/0"
+    video_job_timeout_seconds: int = Field(default=3600, gt=0)
 
     model_config = {
         "env_file": ".env", "env_file_encoding": "utf-8", "hide_input_in_errors": True,

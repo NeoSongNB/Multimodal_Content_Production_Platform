@@ -16,10 +16,12 @@ from app.content.asset_output import historical_reused_images, stored_image
 from app.content.canvas import article_can_plan_images, article_node, image_node, read_canvas, stored_topics, topic_node
 from app.content.context import load_clip_context
 from app.content.models import ContentAction, ContentArticle, ContentRun, ContentTopicRound, GeneratedImage
-from app.content.runtime import ACTIVE_STATUSES, expire_interrupted, launch, validate_provider_config
+from app.content.runtime import ACTIVE_STATUSES, expire_interrupted, validate_provider_config
 from app.content.state import ArticleLength, Review
 from app.content.workflow import validate_review
 from app.assets.schemas import Input
+from app.db import async_session
+from app.workers.jobs import TERMINAL, WorkerEvent, WorkerJob, enqueue_content
 
 router = APIRouter(prefix="/api/v1/content-workflows", tags=["content-workflows"])
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
@@ -72,7 +74,7 @@ async def owned_run(assets, run_id, *, lock=False):
 
 def view(run):
     return {
-        "workflow_id": run.id, "topic_direction": run.request["topic_direction"], "status": run.status,
+        "workflow_id": run.id, "task_id": run.id, "topic_direction": run.request["topic_direction"], "status": run.status,
         "created_at": run.created_at,
         **{key: run.state[key] for key in ("topic_round", "article_version", "selected_topic", "failed_node", "error")
            if key in run.state},
@@ -106,8 +108,8 @@ async def create_content(data: CreateContent, assets: Assets, key: IdempotencyKe
         request=request, state={}, status="generating_topics", execution_id=uuid4(), execution_started_at=now(),
     )
     assets.db.add(run)
+    enqueue_content(assets.db, run, "create", request)
     await assets.db.commit()
-    launch(run.id, run.execution_id, "create", request)
     return view(run)
 
 
@@ -198,21 +200,19 @@ async def existing_action(assets, run_id, key, kind, payload):
     return old
 
 
-async def begin_action(assets, run, key, kind, payload, status):
+def begin_action(assets, run, key, kind, payload, status):
     action = ContentAction(id=uuid4(), workflow_id=run.id, action_key=key, kind=kind, data=payload)
     assets.db.add(action)
     run.status, run.execution_id, run.execution_started_at = status, action.id, now()
-    await assets.db.commit()
     return action
 
 
-async def submit_review(assets, workflow_id, data: Review, key, events=None):
+async def submit_review(assets, workflow_id, data: Review, key):
     run = await owned_run(assets, workflow_id, lock=True)
     review = data.model_dump()
-    if await existing_action(assets, run.id, key, "review", review):
-        if events is not None:
-            events.put_nowait({"type": "done"})
-        return view(run)
+    existing = await existing_action(assets, run.id, key, "review", review)
+    if existing:
+        return view(run), existing.id
     if run.status != data.stage + "_pending":
         raise HTTPException(409, "当前工作流不在该审核阶段")
     try:
@@ -220,11 +220,10 @@ async def submit_review(assets, workflow_id, data: Review, key, events=None):
     except ValueError as error:
         raise HTTPException(409, str(error)) from None
     if data.stage == "article_review" and data.action == "approve":
-        assets.db.add(ContentAction(workflow_id=run.id, action_key=key, kind="review", data=review))
-        run.status = "completed"
-        run.state = {**run.state, "status": "completed", "approved_article_version": data.data.article_version}
+        action = begin_action(assets, run, key, "review", review, "approving_article")
+        enqueue_content(assets.db, run, "approve_article", review)
         await assets.db.commit()
-        return view(run)
+        return view(run), action.id
 
     validate_provider_config()
     seed = run.state.get("topic_seed")
@@ -236,17 +235,19 @@ async def submit_review(assets, workflow_id, data: Review, key, events=None):
         status = "writing_article" if data.action == "approve" else "regenerating_topics"
     else:
         status = "rewriting_article"
-    action = await begin_action(assets, run, key, "review", review, status)
+    action = begin_action(assets, run, key, "review", review, status)
     if seed:
-        launch(run.id, action.id, "seed_topic_review", {"seed": seed, "review": review}, events)
+        enqueue_content(assets.db, run, "seed_topic_review", {"seed": seed, "review": review})
     else:
-        launch(run.id, action.id, "review", review, events)
-    return view(run)
+        enqueue_content(assets.db, run, "review", review)
+    await assets.db.commit()
+    return view(run), action.id
 
 
 @router.post("/{workflow_id}/resume", status_code=202)
 async def resume(workflow_id: UUID, data: Review, assets: Assets, key: IdempotencyKey):
-    return await submit_review(assets, workflow_id, data, key)
+    result, _ = await submit_review(assets, workflow_id, data, key)
+    return result
 
 
 @router.post("/{workflow_id}/resume/stream")
@@ -254,20 +255,35 @@ async def resume_stream(workflow_id: UUID, data: Review, assets: Assets, key: Id
     if not ((data.stage == "topic_review" and data.action == "approve")
             or (data.stage == "article_review" and data.action == "reject")):
         raise HTTPException(422, "该审核动作使用普通恢复接口")
-    events = asyncio.Queue(maxsize=1024)
-    await submit_review(assets, workflow_id, data, key, events)
-    await assets.db.commit()
+    _, job_id = await submit_review(assets, workflow_id, data, key)
+    await assets.db.commit()  # Release the idempotency row lock before streaming.
 
     async def stream():
+        cursor = 0
+        loop = asyncio.get_running_loop()
+        heartbeat = loop.time()
         while not await request.is_disconnected():
-            try:
-                event = await asyncio.wait_for(events.get(), timeout=10)
-            except TimeoutError:
-                yield ": heartbeat\n\n"
+            async with async_session() as db:
+                job = await db.get(WorkerJob, job_id)
+                rows = (await db.scalars(select(WorkerEvent).where(
+                    WorkerEvent.job_id == job_id, WorkerEvent.id > cursor,
+                ).order_by(WorkerEvent.id).limit(200))).all()
+            for row in rows:
+                cursor = row.id
+                yield f"data: {json.dumps(row.event, ensure_ascii=False)}\n\n"
+            if rows:
+                heartbeat = loop.time()
                 continue
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if event["type"] in {"done", "error"}:
+            if job is None or job.state in TERMINAL:
+                event = {"type": "done"}
+                if job and job.state != "done":
+                    event = {"type": "error", "data": {"message": job.error or "工作流已结束"}}
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 return
+            if loop.time() - heartbeat >= 10:
+                yield ": heartbeat\n\n"
+                heartbeat = loop.time()
+            await asyncio.sleep(0.25)
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -295,8 +311,9 @@ async def start_image_render(assets, run, items, key, kind, payload):
     get_storage()
     for item in items:
         item.status = "pending"
-    action = await begin_action(assets, run, key, kind, payload, "generating_images")
-    launch(run.id, action.id, "render_images", [item.id for item in items])
+    begin_action(assets, run, key, kind, payload, "generating_images")
+    enqueue_content(assets.db, run, "render_images", {"ids": [str(item.id) for item in items]})
+    await assets.db.commit()
     return view(run)
 
 
@@ -371,9 +388,9 @@ async def save_branch(assets, run, seed=None):
     if seed is not None:
         run.execution_id, run.execution_started_at = uuid4(), now()
     assets.db.add(run)
-    await assets.db.commit()
     if seed is not None:
-        launch(run.id, run.execution_id, "fork", {"workflow_id": str(run.id), "request": run.request, **seed})
+        enqueue_content(assets.db, run, "fork", {"workflow_id": str(run.id), "request": run.request, **seed})
+    await assets.db.commit()
 
 
 @router.get("/{workflow_id}/canvas")
@@ -475,6 +492,7 @@ async def retry_visuals(workflow_id: UUID, assets: Assets, key: IdempotencyKey):
     run.state = {**run.state, "entry": "images", "status": "extracting_visuals", "failed_node": "", "error": ""}
     request = {**run.request, "image_count": min(2, run.request.get("image_count", 1))}
     payload = {**run.state, "workflow_id": str(run.id), "request": request, "article_content": article.body}
-    action = await begin_action(assets, run, key, "retry_visuals", {}, "extracting_visuals")
-    launch(run.id, action.id, "retry_visuals", payload)
+    begin_action(assets, run, key, "retry_visuals", {}, "extracting_visuals")
+    enqueue_content(assets.db, run, "retry_visuals", payload)
+    await assets.db.commit()
     return view(run)

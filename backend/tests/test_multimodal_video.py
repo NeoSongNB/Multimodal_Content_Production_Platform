@@ -21,11 +21,11 @@ from app.config import settings
 from app.db import Base, get_db
 from app.main import app
 from app.models.database import Task, User, VideoAnalysisUnit
-from app.services import task_runner
 from app.services.video_config import get_video_settings
 from app.services.video_context import evidence_batches, fuse_video_context, source_transcript, validate_plans
 from app.services.video_providers import StageError, decode_observations, image_payload, observation_format
-from app.workers import multimodal
+from app.workers import delivery, multimodal
+from app.workers.jobs import WorkerJob
 
 
 def test_source_clock_and_cross_window_evidence():
@@ -92,7 +92,17 @@ async def test_upload_retry_evidence_reuse_and_soft_delete(tmp_path, monkeypatch
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path / "storage"))
     monkeypatch.setattr(multimodal, "async_session", sessions)
     monkeypatch.setattr(video_inputs, "async_session", sessions)
-    monkeypatch.setattr(task_runner, "async_session", sessions)
+    monkeypatch.setattr(delivery, "async_session", sessions)
+
+    async def claim_video(task_id):
+        async with sessions() as db:
+            ids = (await db.scalars(select(WorkerJob.id).where(
+                WorkerJob.target_id == UUID(task_id), WorkerJob.state == "queued",
+            ))).all()
+        assert len(ids) == 1
+        job = await delivery.claim_job(ids[0])
+        assert str(job.target_id) == task_id
+        return job
     monkeypatch.setenv("VIDEO_VLM_PROVIDER", "mock")
     monkeypatch.setenv("VIDEO_OCR_PROVIDER", "mock")
     monkeypatch.setenv("VIDEO_RECOMMEND_PROVIDER", "mock")
@@ -161,14 +171,13 @@ async def test_upload_retry_evidence_reuse_and_soft_delete(tmp_path, monkeypatch
                 raise StageError("recommend_timeout")
 
             monkeypatch.setattr(multimodal.ClipAnalyzer, "analyze_context", fail_recommend)
-            monkeypatch.setattr(task_runner, "_claim_lock", asyncio.Lock())
-            assert await task_runner._claim_next_pending_task(0) == task_id
+            await claim_video(task_id)
             await multimodal.run_multimodal_pipeline(UUID(task_id))
             detail = (await client.get(f"/video-tasks/{task_id}")).json()
             assert detail["status"] == "failed" and detail["progress"] < 100
             assert (await client.post(f"/video-tasks/{task_id}/retry")).status_code == 200
             monkeypatch.setattr(multimodal.ClipAnalyzer, "analyze_context", original_recommend)
-            assert await task_runner._claim_next_pending_task(0) == task_id
+            await claim_video(task_id)
             await multimodal.run_multimodal_pipeline(UUID(task_id))
             detail = (await client.get(f"/video-tasks/{task_id}")).json()
             assert detail["status"] == "completed" and detail["branch_status"]["asr"]["status"] == "skipped"
@@ -210,7 +219,7 @@ async def test_upload_retry_evidence_reuse_and_soft_delete(tmp_path, monkeypatch
                 response = await client.post("/video-tasks", json={**create_data, "video_input_id": new_input})
                 assert response.status_code == 201
                 new_task = response.json()["task_id"]
-                assert await task_runner._claim_next_pending_task(0) == new_task
+                await claim_video(new_task)
                 return new_task
 
             no_evidence_task = await create_another_task()

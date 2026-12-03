@@ -21,6 +21,7 @@ from app.db import Base
 from app.assets import models as asset_models  # noqa: F401
 from app.content import models as content_models  # noqa: F401
 from app.models.database import Clip, Task  # noqa: F401
+from app.workers import jobs as worker_models  # noqa: F401
 
 config = context.config
 

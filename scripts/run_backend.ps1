@@ -26,7 +26,7 @@ if (
 }
 
 try {
-    $command = 'uv run python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 1>"{0}" 2>"{1}"' -f $stdoutPath, $stderrPath
+    $command = 'uv run --no-sync python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 1>"{0}" 2>"{1}"' -f $stdoutPath, $stderrPath
     & cmd.exe /c $command
     exit $LASTEXITCODE
 } finally {

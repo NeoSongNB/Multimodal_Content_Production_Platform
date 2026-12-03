@@ -9,7 +9,6 @@ from app.config import settings
 from app.db import engine
 from app.api.assets import router as assets_router
 from app.api.content import router as content_router
-from app.content.runtime import stop_jobs
 from app.assets.local_api import router as local_assets_router
 from app.assets.search import search_index_loop
 from app.assets.service import cleanup_loop
@@ -18,7 +17,8 @@ from app.api.video_inputs import router as video_input_router
 from app.api.tasks import router as tasks_router
 from app.api.clips import router as clips_router
 from app.api.export import router as export_router
-from app.services.task_runner import start_task_runner, stop_task_runner
+from app.services.upload_cleanup import clean_uploads_loop
+from app.workers.dispatcher import dispatch_loop
 
 app = FastAPI(
     title="AI Slice - 直播切片自动剪辑",
@@ -48,19 +48,18 @@ app.include_router(export_router)
 
 @app.on_event("startup")
 async def startup_event():
-    await start_task_runner()
+    app.state.dispatcher = asyncio.create_task(dispatch_loop())
+    app.state.upload_cleanup = asyncio.create_task(clean_uploads_loop())
     app.state.asset_cleanup = asyncio.create_task(cleanup_loop())
     app.state.asset_index = asyncio.create_task(search_index_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    for task in (app.state.asset_cleanup, app.state.asset_index):
+    for task in (app.state.dispatcher, app.state.upload_cleanup, app.state.asset_cleanup, app.state.asset_index):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
-    await stop_jobs()
-    await stop_task_runner()
 
 
 @app.get("/api/v1/health")
