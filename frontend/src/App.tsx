@@ -1,16 +1,17 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import PageTransition from './components/PageTransition';
 import SessionGate from './components/SessionGate';
 import StudioIcon from './components/StudioIcon';
 import AssetPage from './pages/AssetPage';
-import ContentDetailPage from './pages/ContentDetailPage';
 import ContentListPage from './pages/ContentListPage';
 import ContentNewPage from './pages/ContentNewPage';
 import TaskDetailPage from './pages/TaskDetailPage';
 import TaskListPage from './pages/TaskListPage';
 import UploadPage from './pages/UploadPage';
 import { isLocalSession, setSessionToken } from './services/session';
+
+const ContentDetailPage = lazy(() => import('./pages/ContentDetailPage'));
 
 function TaskDetailRoute() {
   const { taskId } = useParams();
@@ -19,7 +20,11 @@ function TaskDetailRoute() {
 
 function ContentDetailRoute() {
   const { workflowId } = useParams();
-  return <ContentDetailPage key={workflowId} />;
+  return (
+    <Suspense fallback={<section className="surface empty-state" role="status">正在加载工作流…</section>}>
+      <ContentDetailPage key={workflowId} />
+    </Suspense>
+  );
 }
 
 function Workbench() {

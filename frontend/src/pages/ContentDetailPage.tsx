@@ -3,6 +3,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { ErrorState, LoadingSkeleton } from '../components/AsyncState';
 import ConfirmDialog from '../components/ConfirmDialog';
 import { useUnsavedChanges } from '../utils/useUnsavedChanges';
+import ArticleBody from '../components/ArticleBody';
 import ContentCanvas from '../components/ContentCanvas';
 import ContentImagePlan from '../components/ContentImagePlan';
 import ContentStatus from '../components/ContentStatus';
@@ -13,18 +14,6 @@ import type { Article, CanvasNode, CanvasState, ContentHistory, ContentSnapshot,
 import { contentApi as service, contentCanvasApi } from '../services/contentApi';
 import { getAssetUrl } from '../services/assets';
 import { formatCreatedAt } from '../utils/taskTime';
-
-function ArticleBody({ text }: { text: string }) {
-  return <div className="article-body">{text.split(/\r?\n\r?\n/).filter(Boolean).map((section, index) => {
-    const heading = /^(#{1,3}) (.*)$/.exec(section);
-    if (heading) return heading[1].length === 1 ? <h3 key={index}>{heading[2]}</h3> : <h4 key={index}>{heading[2]}</h4>;
-    const lines = section.split(/\r?\n/);
-    if (lines.every(line => /^[-*] /.test(line))) {
-      return <ul key={index}>{lines.map((line, position) => <li key={position}>{line.slice(2)}</li>)}</ul>;
-    }
-    return <p key={index}>{section}</p>;
-  })}</div>;
-}
 
 function ImagePreview({ item }: { item: ImageResult }) {
   const { asset_id: assetId, preview_url: preview } = item;
