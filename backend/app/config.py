@@ -48,10 +48,10 @@ class Settings(BaseSettings):
     deepseek_model: str = "deepseek-chat"
 
     # Select a text backend independently of image generation and transcription.
-    text_provider: Literal["deepseek", "ark", "freellmapi"] | None = None
-    freellmapi_api_key: str = ""
-    freellmapi_base_url: str = "http://127.0.0.1:31415/v1"
-    freellmapi_model: str = "glm-4.7-flash"
+    text_provider: Literal["deepseek", "ark", "qwen"] | None = None
+    dashscope_api_key: str = ""
+    dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    dashscope_model: str = "qwen-plus"
 
     # Video transcription follows the model provider unless explicitly overridden.
     asr_provider: Literal["groq", "volcengine"] | None = None
@@ -112,26 +112,26 @@ class Settings(BaseSettings):
 
     @property
     def text_api_key(self):
-        if self.active_text_provider == "freellmapi":
-            return self.freellmapi_api_key
+        if self.active_text_provider == "qwen":
+            return self.dashscope_api_key
         return self.ark_api_key if self.active_text_provider == "ark" else self.deepseek_api_key
 
     @property
     def text_base_url(self):
-        if self.active_text_provider == "freellmapi":
-            return self.freellmapi_base_url
+        if self.active_text_provider == "qwen":
+            return self.dashscope_base_url
         return self.ark_base_url if self.active_text_provider == "ark" else self.deepseek_base_url
 
     @property
     def text_model(self):
-        if self.active_text_provider == "freellmapi":
-            return self.freellmapi_model
+        if self.active_text_provider == "qwen":
+            return self.dashscope_model
         return self.ark_text_model if self.active_text_provider == "ark" else self.deepseek_model
 
     @property
     def text_options(self):
-        if self.active_text_provider == "freellmapi":
-            return {"extra_headers": {"X-FreeLLM-Cache": "off", "X-FreeLLM-Compress": "off"}}
+        if self.active_text_provider == "qwen":
+            return {"extra_body": {"enable_thinking": False}}
         return {"extra_body": {"thinking": {"type": "disabled"}}} if self.active_text_provider == "ark" else {}
 
     @property

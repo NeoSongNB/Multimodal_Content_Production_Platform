@@ -13,7 +13,7 @@ def model(monkeypatch):
     complete = AsyncMock()
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
     monkeypatch.setattr(analyzer, "open_text_client", lambda: client)
-    monkeypatch.setattr(analyzer.settings, "text_provider", "freellmapi")
+    monkeypatch.setattr(analyzer.settings, "text_provider", "qwen")
     return complete
 
 

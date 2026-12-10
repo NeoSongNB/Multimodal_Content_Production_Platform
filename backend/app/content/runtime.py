@@ -67,6 +67,8 @@ def validate_provider_config(*, image=False):
     if image:
         if not all((settings.image_api_key, settings.image_base_url, settings.image_model)):
             raise HTTPException(503, "生图模型尚未配置。本地演示可启用 CONTENT_MOCK")
+    elif settings.active_text_provider == "qwen" and not settings.text_api_key:
+        raise HTTPException(503, "千问文字模型尚未配置，请在后端 .env 填写 DASHSCOPE_API_KEY")
     elif not all((settings.text_api_key, settings.text_base_url, settings.text_model)):
         raise HTTPException(503, "图文文字模型尚未配置。本地演示可启用 CONTENT_MOCK")
 
@@ -91,6 +93,7 @@ async def open_content_image():
             yield ImageService(
                 image_client, settings.image_api_key, settings.image_model, settings.image_base_url,
                 size=settings.ark_image_size if settings.model_provider == "ark" else "1728x2304",
+                ark_download_limit=settings.asset_image_max_bytes if settings.model_provider == "ark" else None,
             )
 
 
@@ -161,7 +164,14 @@ async def emit_failure(run_id, execution_id):
                 GeneratedImage.status.in_(("pending", "generating")),
             ))
             for row in rows:
-                row.status, row.error_stage = "failed", ("storage" if row.object_key else "generation")
+                row.status = "failed"
+                path = spool_path(row.id)
+                if row.object_key or path.is_file():
+                    row.error_stage = "storage"
+                elif path.with_suffix(".ark-url").is_file():
+                    row.error_stage = "download"
+                else:
+                    row.error_stage = "generation"
         status, has_failures = await image_run_result(db, run) if had_images else ("failed", False)
         failed_node = "generate_images" if has_failures else "extract_visuals" if run.status == "extracting_visuals" else ""
         run.status = status

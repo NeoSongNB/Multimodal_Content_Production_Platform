@@ -8,6 +8,7 @@ from uuid import uuid4
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
+from openai import APITimeoutError
 
 from .providers import ContentLLM, ModelResult
 from .state import ContentProductionState, ProductionInput, Review
@@ -68,10 +69,17 @@ def failure(
         node,
         type(error).__name__,
     )
+    message = f"{node} 未能生成有效结果"
+    if node == "extract_visuals":
+        message = (
+            "提取配图描述超时，请从已审核文章重试配图。"
+            if isinstance(error, (APITimeoutError, TimeoutError))
+            else "未能提取有效的配图描述，请从已审核文章重试配图。"
+        )
     return {
         "status": "failed",
         "failed_node": node,
-        "error": f"{node} 未能生成有效结果",
+        "error": message,
         "node_metrics": metrics(state, node, started),
     }
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from datetime import timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -16,9 +17,11 @@ from app.config import settings
 from app.db import async_session
 from app.workers.jobs import retryable_storage_error
 from .models import ContentArticle, ContentRun, GeneratedImage
+from .providers import ImageService
 
 logger = logging.getLogger(__name__)
 image_limit = asyncio.Semaphore(6)
+ARK_LINK_REUSE_SECONDS = 23 * 60 * 60
 
 
 class ExecutionEnded(Exception):
@@ -58,6 +61,20 @@ async def active_run(db, run_id, execution_id, lock=True):
 
 def spool_path(item_id):
     return Path(settings.storage_dir) / "asset-spool" / item_id.hex
+
+
+def fresh_ark_link(path: Path) -> str | None:
+    try:
+        if time.time() - path.stat().st_mtime < ARK_LINK_REUSE_SECONDS:
+            return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def clear_spool(path: Path):
+    path.unlink(missing_ok=True)
+    path.with_suffix(".ark-url").unlink(missing_ok=True)
 
 
 def stored_image(item):
@@ -106,7 +123,16 @@ class ImageOutput:
                     if not item.object_key:
                         data = await asyncio.to_thread(path.read_bytes)
                 else:
-                    data = await provider.generate(item.visual_point)
+                    if isinstance(provider, ImageService) and provider.ark_download_limit is not None:
+                        link_path = path.with_suffix(".ark-url")
+                        url = await asyncio.to_thread(fresh_ark_link, link_path)
+                        if not url:
+                            url = await provider.request_ark_image(item.visual_point)
+                            await asyncio.to_thread(durable_file, link_path, url.encode("utf-8"))
+                        stage = "download"
+                        data = await provider.download_ark_image(url, provider.ark_download_limit)
+                    else:
+                        data = await provider.generate(item.visual_point)
                     mime = sniff_mime(data[:128]) if data else None
                     if not mime or not mime.startswith("image/") or len(data) > settings.asset_image_max_bytes:
                         raise ValueError("无效的配图产物")
@@ -195,7 +221,7 @@ class ImageOutput:
             await db.commit()
 
         try:
-            await asyncio.to_thread(path.unlink, missing_ok=True)
+            await asyncio.to_thread(clear_spool, path)
         except OSError:
             logger.warning("Could not clear archived image spool %s", item_id)
         return str(asset.id)
@@ -211,7 +237,7 @@ async def cleanup_cancelled_images():
             try:
                 if item.object_key:
                     await storage_call(get_storage().delete, item.object_key)
-                await asyncio.to_thread(spool_path(item.id).unlink, missing_ok=True)
+                await asyncio.to_thread(clear_spool, spool_path(item.id))
             except Exception as error:
                 logger.warning("Cancelled image cleanup %s failed (%s)", item.id, type(error).__name__)
                 continue

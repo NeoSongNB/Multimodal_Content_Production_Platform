@@ -1,5 +1,6 @@
 import asyncio
 from base64 import b64decode
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from os import getenv
 from uuid import UUID, uuid4
@@ -7,6 +8,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 import pytest_asyncio
+from openai import APITimeoutError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -16,6 +18,8 @@ from app.assets.models import Asset, AssetUpload, now
 from app.assets.storage import get_storage
 from app.config import settings
 from app.content import asset_output, runtime
+from app.content.models import ContentRun
+from app.content.providers import ImageService
 from app.db import Base, get_db
 from app.main import app
 from app.models.database import Clip, Task, User
@@ -273,6 +277,104 @@ async def render_visual_plan(client, owner, url, item):
     response = await client.post(url + "/generate-image", headers={**owner, "Idempotency-Key": "render-" + item["id"]},
                                  json={"image_item_id": item["id"]})
     assert response.status_code == 202, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_checkpoint", [True, False])
+async def test_retry_visual_extraction_reuses_approved_article(env, monkeypatch, keep_checkpoint):
+    client, sessions, postgres = env
+    owner, _ = await account(client, sessions, "visual-owner")
+    stranger, _ = await account(client, sessions, "visual-stranger")
+    url, article = await advance_to_article(client, owner, {"topic_direction": "独立选题", "image_count": 2})
+    original_extract = runtime.MockContentProvider.extract_visuals
+    attempted = []
+    retry_started, continue_retry = asyncio.Event(), asyncio.Event()
+
+    async def extract(self, body, count):
+        attempted.append((body, count))
+        if len(attempted) == 1:
+            raise APITimeoutError(request=httpx.Request("POST", "http://fixture/chat/completions"))
+        retry_started.set()
+        await continue_retry.wait()
+        return await original_extract(self, body, count)
+
+    monkeypatch.setattr(runtime.MockContentProvider, "extract_visuals", extract)
+    article_url = url
+    url = await start_visual_plan(client, owner, article_url, article, 2)
+    run_id = UUID(url.rsplit("/", 1)[-1])
+    failure = await wait_status(client, owner, url, "failed")
+    assert failure["failed_node"] == "extract_visuals" and "超时" in failure["error"]
+    assert (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"] == []
+
+    # A previously failed run has the legacy message and can resume from the saved article alone.
+    async with sessions() as db:
+        run = await db.get(ContentRun, run_id)
+        run.state = {**run.state, "error": "extract_visuals 未能生成有效结果"}
+        await db.commit()
+    if not keep_checkpoint and not postgres:
+        await runtime.memory_checkpointer.adelete_thread(str(run_id))
+
+    retry = url + "/retry-visuals"
+    headers = {**owner, "Idempotency-Key": "visual-retry"}
+    assert (await client.post(retry, headers={**stranger, "Idempotency-Key": "visual-retry"})).status_code == 404
+    try:
+        response = await client.post(retry, headers=headers)
+        assert response.status_code == 202 and response.json()["status"] == "extracting_visuals"
+        await asyncio.wait_for(retry_started.wait(), timeout=4)
+        assert (await client.post(retry, headers=headers)).status_code == 202
+        assert (await client.post(retry, headers={**owner, "Idempotency-Key": "duplicate-click"})).status_code == 409
+    finally:
+        continue_retry.set()
+
+    await wait_status(client, owner, url, "visual_review_pending")
+    assert (await client.post(retry, headers=headers)).json()["status"] == "visual_review_pending"
+    assert (await client.get(article_url + "/article", headers=owner)).json() == article
+    assert len((await client.get(article_url + "/history", headers=owner)).json()) == 2
+    images = (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"]
+    assert len(images) == 2 and all(image["status"] == "planned" and not image.get("asset_id") for image in images)
+    assert attempted == [(article["content"], 2)] * 2
+
+
+@pytest.mark.asyncio
+async def test_retry_ark_download_reuses_link_without_another_generation(env, monkeypatch):
+    client, sessions, _ = env
+    owner, _ = await account(client, sessions, "download-owner")
+    url, article = await advance_to_article(client, owner, {"topic_direction": "离线下载验证", "image_count": 1})
+    calls = []
+
+    def reply(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(200, json={
+                "data": [{"url": "https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/fixture.png"}],
+            })
+        if calls.count("GET") == 1:
+            raise httpx.ReadTimeout("fixture timeout", request=request)
+        return httpx.Response(200, content=PNG)
+
+    @asynccontextmanager
+    async def fake_image_provider():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+            yield ImageService(
+                http, "fixture", "fixture", "https://api.test/v3", ark_download_limit=1024,
+            )
+
+    monkeypatch.setattr(runtime, "open_content_image", fake_image_provider)
+    url = await start_visual_plan(client, owner, url, article, 1)
+    (plan,) = await planned_images(client, owner, url)
+    await render_visual_plan(client, owner, url, plan)
+    await wait_status(client, owner, url, "failed")
+    item = (await client.get(url + "/outputs", headers=owner)).json()["image_generation_items"][0]
+    assert item["error_stage"] == "download"
+    link = asset_output.spool_path(UUID(item["id"])).with_suffix(".ark-url")
+    assert link.is_file()
+
+    response = await client.post(url + "/retry", headers={**owner, "Idempotency-Key": "download-retry"},
+                                 json={"image_item_ids": [item["id"]]})
+    assert response.status_code == 202
+    await wait_status(client, owner, url, "completed")
+    assert calls == ["POST", "GET", "GET"]
+    assert not link.exists()
 
 
 @pytest.mark.asyncio

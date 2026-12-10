@@ -129,13 +129,15 @@ npm run dev
 
 | 能力 | 主要配置 |
 | --- | --- |
-| 文字生成与推荐 | 默认示例使用 `MODEL_PROVIDER=ark`，填写 `ARK_API_KEY`。可用 `TEXT_PROVIDER` 切换该版本支持的 Ark、DeepSeek 或 FreeLLMAPI。图文真实生成需设置 `CONTENT_MOCK=false`。 |
+| 文字生成与推荐 | 默认示例使用 `MODEL_PROVIDER=ark`，填写 `ARK_API_KEY`。可用 `TEXT_PROVIDER` 单独选择 `ark`、`deepseek` 或 `qwen`。图文真实生成需设置 `CONTENT_MOCK=false`。 |
 | 语音转录 | Ark 配置默认使用豆包语音，需 `VOLC_ASR_API_KEY`。`VOLC_ASR_MODE=standard` 通过 TOS 暂存音频并签发短时访问地址。使用 Groq 时配置 `ASR_PROVIDER=groq` 和 `GROQ_API_KEY`。 |
 | 画面与 OCR | `VIDEO_VLM_PROVIDER=ark` 时配置 `VIDEO_VLM_MODEL`，可用独立 `VIDEO_VLM_API_KEY`。Tesseract 使用本机可执行文件和对应语言包。视频配置见 `VIDEO_*` 示例。 |
 | 配图 | 方舟配置使用 Seedream，支持单独配置 `ARK_IMAGE_API_KEY`。其他生图端点可按适配器配置 `CONTENT_IMAGE_*`。 |
 | 媒体归档 | 本地演示使用 `ASSET_STORAGE=local`。私有 TOS 使用 `ASSET_STORAGE=tos` 和 `TOS_*`，并为前端来源配置上传和预览所需的 CORS。 |
 
 API 和 Worker 应连接同一个 PostgreSQL 和 Redis。跨主机部署时，在相同路径挂载持久化存储，以便读取上传音频、关键帧和配图暂存文件。真实模型可能产生供应商费用。 [配置示例](backend/.env.example)
+
+**接入阿里云百炼。** 在 `backend/.env` 设置 `TEXT_PROVIDER=qwen` 并填写 `DASHSCOPE_API_KEY`。默认使用北京地域的 OpenAI 兼容地址和 `qwen-plus`，可通过 `DASHSCOPE_BASE_URL` 和 `DASHSCOPE_MODEL` 调整。千问用于选题、写稿、提取配图描述和视频文本分析。生图与语音识别由各自的供应商配置决定。 [阿里云百炼接入说明](https://help.aliyun.com/zh/model-studio/model-calling-in-sub-workspace)
 
 </details>
 

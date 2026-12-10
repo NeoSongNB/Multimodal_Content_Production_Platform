@@ -7,7 +7,7 @@ import pytest
 from openai import AsyncOpenAI
 
 from app.config import Settings, settings
-from app.content.providers import ContentLLM, ImageService
+from app.content.providers import ContentLLM, ImageDownloadError, ImageService
 from app.content.state import ProductionInput
 from app.services import text_client, transcriber
 
@@ -27,34 +27,55 @@ def test_ark_shared_config_and_precedence(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_gateway_overrides_text_without_using_ark_credentials(monkeypatch):
+async def test_qwen_overrides_text_without_using_ark_credentials(monkeypatch):
     config = Settings(
-        _env_file=None, model_provider="ark", text_provider="freellmapi",
-        ark_api_key="fixture-ark", freellmapi_api_key=FIXTURE_KEY,
+        _env_file=None, model_provider="ark", text_provider="qwen",
+        ark_api_key="fixture-ark", dashscope_api_key=FIXTURE_KEY,
     )
     assert config.image_api_key == "fixture-ark"
     assert config.speech_provider == "volcengine"
     monkeypatch.setattr(text_client, "settings", config)
 
     def reply(request):
-        assert str(request.url) == "http://127.0.0.1:31415/v1/chat/completions"
+        assert str(request.url) == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
         assert request.headers["Authorization"] == f"Bearer {FIXTURE_KEY}"
-        assert request.headers["X-FreeLLM-Cache"] == "off"
         payload = json.loads(request.content)
-        assert payload["model"] == "glm-4.7-flash"
-        assert "thinking" not in payload
+        assert payload["model"] == "qwen-plus"
+        assert payload["enable_thinking"] is False
         assert payload["response_format"] == {"type": "json_object"}
         return httpx.Response(200, json={"choices": [{"message": {"content": '{"topics":[{"title":"示例"}]}'}}]})
 
     monkeypatch.setattr(
-        text_client, "DefaultAsyncHttpxClient",
-        lambda **options: httpx.AsyncClient(transport=httpx.MockTransport(reply), **options),
+        text_client, "AsyncOpenAI",
+        lambda **options: AsyncOpenAI(http_client=httpx.AsyncClient(transport=httpx.MockTransport(reply)), **options),
     )
     async with text_client.open_text_client() as client:
         assert client.max_retries == 0
         provider = ContentLLM(client, config.text_model, options=config.text_options)
         result = await provider.plan_topics(ProductionInput(topic_direction="测试", topic_count=1), "")
         assert result.value == ["示例"]
+
+
+@pytest.mark.asyncio
+async def test_visual_extraction_streams_content_with_its_own_timeout():
+    def reply(request):
+        payload = json.loads(request.content)
+        assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
+        assert request.extensions["timeout"]["read"] == 120
+        parts = [
+            {"choices": [{"delta": {"reasoning_content": "不计入配图描述"}}]},
+            {"choices": [{"delta": {"content": "1. 封面"}}]},
+            {"choices": [{"delta": {"content": "画面\n2. 正文配图"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 30, "total_tokens": 50}},
+        ]
+        events = "".join(f"data: {json.dumps(part)}\n\n" for part in parts)
+        return httpx.Response(200, text=events + "data: [DONE]\n\n", headers={"Content-Type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+        async with AsyncOpenAI(api_key=FIXTURE_KEY, base_url="http://test/v1", http_client=http, timeout=60) as client:
+            result = await ContentLLM(client, "fixture").extract_visuals("已审核的正文", 2)
+    assert result.value == ["封面画面", "正文配图"]
+    assert (result.input_tokens, result.output_tokens) == (20, 30)
 
 
 @pytest.mark.asyncio
@@ -84,6 +105,38 @@ async def test_ark_request_contracts_work_without_network():
             image = ImageService(http, config.image_api_key, config.image_model, config.image_base_url, size=config.ark_image_size)
             assert await image.generate("图片示例") == b"fixture"
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ok", "large", "untrusted", "redirect"])
+async def test_ark_downloads_generated_image_without_forwarding_credentials(outcome):
+    calls = []
+    host = "ark-content-generation-v2-cn-beijing.tos-cn-beijing.volces.com"
+    download_url = f"https://{host}/image.png?download=fixture"
+    if outcome == "untrusted":
+        download_url = "https://untrusted.test/image.png"
+
+    def reply(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            assert request.headers["Authorization"] == f"Bearer {FIXTURE_KEY}"
+            assert json.loads(request.content)["response_format"] == "url"
+            return httpx.Response(200, json={"data": [{"url": download_url}]})
+        assert str(request.url) == download_url
+        assert "Authorization" not in request.headers
+        if outcome == "redirect":
+            return httpx.Response(302, headers={"Location": "https://untrusted.test/image.png"})
+        return httpx.Response(200, content=b"image bytes")
+
+    limit = 5 if outcome == "large" else 1024
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+        image = ImageService(http, FIXTURE_KEY, "fixture", "https://api.test/v3", ark_download_limit=limit)
+        if outcome == "ok":
+            assert await image.generate("配图") == b"image bytes"
+        else:
+            with pytest.raises(ImageDownloadError):
+                await image.generate("配图")
+    assert calls == (["POST"] if outcome == "untrusted" else ["POST", "GET"])
 
 
 @pytest.mark.asyncio
