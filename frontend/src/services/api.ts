@@ -88,15 +88,14 @@ export async function getTasks(page = 1, signal?: AbortSignal) {
   return data;
 }
 
-export async function getTask(taskId: string): Promise<TaskDetail> {
-  const { data } = await api.get<TaskDetail>(`/video-tasks/${taskId}`);
-  const task = normalizeTaskDetailResponse(data);
-  if (task.status === 'completed' && (!task.analysis_mode || task.analysis_mode === 'audio_only') &&
-      !task.clips.some(clip => clip.is_supplemental)) {
-    const { data: extraClips } = await api.post<TaskClip[]>(`/video-tasks/${taskId}/clips/supplemental`);
-    task.clips = [...task.clips, ...extraClips];
-  }
-  return task;
+export async function getTask(taskId: string, signal?: AbortSignal): Promise<TaskDetail> {
+  const { data } = await api.get<TaskDetail>(`/video-tasks/${taskId}`, { signal });
+  return normalizeTaskDetailResponse(data);
+}
+
+export async function getSupplementalClips(taskId: string, signal: AbortSignal): Promise<TaskClip[]> {
+  const { data } = await api.post<TaskClip[]>(`/video-tasks/${taskId}/clips/supplemental`, undefined, { signal });
+  return data;
 }
 
 export async function getVideoContext(taskId: string, page: number, signal: AbortSignal, clipId?: string) {

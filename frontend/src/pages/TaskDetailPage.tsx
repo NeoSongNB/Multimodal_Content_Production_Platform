@@ -11,7 +11,7 @@ import StudioIcon from '../components/StudioIcon';
 import VideoStatus from '../components/VideoStatus';
 import VideoEvidencePanel from '../components/VideoEvidencePanel';
 import {
-  apiMessage, apiStatus, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
+  apiMessage, apiStatus, getSupplementalClips, getTask, getTranscript, renameTask, retryTask, saveClipSelection, subscribeTaskProgress,
   type ProgressUpdate, type TranscriptSegment,
 } from '../services/api';
 import { archiveFile, assetError, getClipAssets, type UploadJob } from '../services/assets';
@@ -37,6 +37,8 @@ export default function TaskDetailPage() {
   useUnsavedChanges(newName !== null && newName !== task?.video_filename);
   const [savingName, setSavingName] = useState(false);
   const [savingSelection, setSavingSelection] = useState(false);
+  const [supplementalError, setSupplementalError] = useState(false);
+  const [supplementalRetry, setSupplementalRetry] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportSession, setExportSession] = useState(0);
   const [archivedClips, setArchivedClips] = useState<Record<string, string>>({});
@@ -54,19 +56,37 @@ export default function TaskDetailPage() {
   const [transcriptReload, setTranscriptReload] = useState(0);
   const active = Boolean(task && !['completed', 'failed'].includes(task.status));
   const ready = task?.status === 'completed';
+  const needsSupplemental = ready && (!task.analysis_mode || task.analysis_mode === 'audio_only') &&
+    !task.clips.some(clip => clip.is_supplemental);
   const multimodal = task?.analysis_mode === 'multimodal' || task?.analysis_mode === 'visual_only';
   const transcribing = task?.status === 'transcribing' && !multimodal;
   const canViewTranscript = Boolean(task && ['analyzing', 'saving_results', 'completed', 'failed'].includes(task.status));
 
   useEffect(() => {
-    let current = true;
-    void getTask(taskId).then(data => {
-      if (current) { setTask(data); setLoadError(''); }
+    const controller = new AbortController();
+    void getTask(taskId, controller.signal).then(data => {
+      if (!controller.signal.aborted) { setTask(data); setLoadError(''); }
     }).catch(problem => {
-      if (current) setLoadError(apiStatus(problem) === 404 ? '视频任务不存在或不可访问。' : apiMessage(problem, '无法读取视频任务。'));
+      if (!controller.signal.aborted) setLoadError(apiStatus(problem) === 404 ? '视频任务不存在或不可访问。' : apiMessage(problem, '无法读取视频任务。'));
     });
-    return () => { current = false; };
+    return () => controller.abort();
   }, [taskId, reloading]);
+
+  useEffect(() => {
+    if (!needsSupplemental) return;
+    const controller = new AbortController();
+    void getSupplementalClips(taskId, controller.signal).then(clips => {
+      if (controller.signal.aborted || clips.length === 0) return;
+      setTask(current => {
+        if (!current || current.status !== 'completed') return current;
+        const existing = new Set(current.clips.map(clip => clip.id));
+        return { ...current, clips: [...current.clips, ...clips.filter(clip => !existing.has(clip.id))] };
+      });
+    }).catch(() => {
+      if (!controller.signal.aborted) setSupplementalError(true);
+    });
+    return () => controller.abort();
+  }, [needsSupplemental, supplementalRetry, taskId]);
 
   useEffect(() => () => clipExport.current?.abort(), []);
 
@@ -93,7 +113,7 @@ export default function TaskDetailPage() {
     let pending: ProgressUpdate | undefined;
     const terminal = (status: string) => ['completed', 'failed'].includes(status);
     async function refresh() {
-      const fresh = await getTask(taskId);
+      const fresh = await getTask(taskId, controller.signal);
       if (!controller.signal.aborted) { setTask(fresh); setLoadError(''); }
       return terminal(fresh.status);
     }
@@ -397,6 +417,12 @@ export default function TaskDetailPage() {
               <button className="btn-quiet" disabled={savingSelection || exporting || !selectedClips.length} onClick={() => { void selectClips(selectedClips.map(clip => clip.id), false); }}>清除选择</button>
             </div>}
           </div>
+          {needsSupplemental && supplementalError && <div className="inline-feedback is-error" role="status">
+            无法加载候选外片段。 <button type="button" className="btn-quiet" onClick={() => {
+              setSupplementalError(false);
+              setSupplementalRetry(attempt => attempt + 1);
+            }}>重试加载</button>
+          </div>}
           {task.clips.length === 0 ? <div className="empty-state"><StudioIcon name="video" /><h3>本次没有可用片段</h3>
             <p>可查看下方的转录结果，或选择其他视频新建任务。</p></div> :
             <div className="clip-list">
