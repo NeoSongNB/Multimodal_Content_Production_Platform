@@ -13,6 +13,12 @@ $nodeModules = Join-Path $frontendDir "node_modules"
 $runDir = Join-Path $repoRoot ".run"
 $logDir = Join-Path $repoRoot "logs"
 $windowStyle = if ($ShowWindows) { "Normal" } else { "Hidden" }
+$serviceScripts = [ordered]@{
+    backend = "run_backend.ps1"
+    frontend = "run_frontend.ps1"
+    "worker-video" = "run_worker.ps1"
+    "worker-content" = "run_worker.ps1"
+}
 
 function Find-FfmpegBinDir {
     param([string]$Root)
@@ -63,6 +69,9 @@ function Invoke-TaskKill {
 
     Write-Step "Closing $Label (PID $ProcessId)..."
     & taskkill.exe /PID $ProcessId /T /F | Out-Null
+    if ($LASTEXITCODE -ne 0 -and (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+        throw "Could not stop $Label."
+    }
 }
 
 function Get-PidFromFile {
@@ -87,47 +96,18 @@ function Stop-ManagedProcess {
     $pidPath = Join-Path $runDir "$Name.pid"
     $pidValue = Get-PidFromFile -PidPath $pidPath
 
-    if ($pidValue) {
-        try {
+    if ($pidValue -gt 0) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue"
+        $scriptPath = Join-Path $PSScriptRoot $serviceScripts[$Name]
+        $scriptArgument = '(?:^|\s)-File\s+"?' + [regex]::Escape($scriptPath) + '"?(?=\s|$)'
+        if ($process.Name -eq "powershell.exe" -and $process.CommandLine -match $scriptArgument) {
             Invoke-TaskKill -ProcessId $pidValue -Label $Name
-        } catch {
-            Write-Step "Skipping $Name cleanup: $($_.Exception.Message)"
+        } elseif ($process) {
+            Write-Step "Ignoring stale PID for $Name (PID $pidValue)."
         }
     }
 
-    Remove-Item -Path $pidPath -Force -ErrorAction SilentlyContinue
-}
-
-function Stop-PortOwners {
-    param([int]$Port)
-
-    $pids = @()
-    $lines = netstat -ano -p tcp | Select-String "LISTENING"
-    foreach ($line in $lines) {
-        $parts = [regex]::Split($line.ToString().Trim(), "\s+")
-        if ($parts.Length -lt 5) {
-            continue
-        }
-
-        if ($parts[1] -like "*:$Port") {
-            $pidValue = 0
-            if ([int]::TryParse($parts[-1], [ref]$pidValue) -and $pidValue -gt 0) {
-                $pids += $pidValue
-            }
-        }
-    }
-
-    $pids | Sort-Object -Unique | ForEach-Object {
-        try {
-            Invoke-TaskKill -ProcessId $_ -Label "port $Port owner"
-        } catch {
-            Write-Step "Skipping port $Port cleanup: $($_.Exception.Message)"
-        }
-    }
-}
-
-function Stop-BackendPythonProcesses {
-    # uv 管理的进程通过 PID 文件和端口清理，无需按 Python 路径匹配
+    Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
 }
 
 function Test-TcpPort {
@@ -191,12 +171,11 @@ function Wait-TcpPort {
 function Start-ServiceHost {
     param(
         [string]$Name,
-        [string]$ScriptName,
         [string]$Queue
     )
 
     $pidPath = Join-Path $runDir "$Name.pid"
-    $scriptPath = Join-Path $PSScriptRoot $ScriptName
+    $scriptPath = Join-Path $PSScriptRoot $serviceScripts[$Name]
 
     Remove-Item -Path $pidPath -Force -ErrorAction SilentlyContinue
 
@@ -243,24 +222,22 @@ function Start-ServiceHost {
 
 New-Item -ItemType Directory -Force -Path $runDir, $logDir | Out-Null
 
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    throw "uv was not found in PATH. Install it from https://docs.astral.sh/uv/"
-}
-Assert-Path -Path $backendEnv -Message "Missing backend env file: $backendEnv"
-Assert-Path -Path $nodeModules -Message "Missing frontend dependencies: $nodeModules"
+if (-not $StopOnly) {
+    if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+        throw "uv was not found in PATH. Install it from https://docs.astral.sh/uv/"
+    }
+    Assert-Path -Path $backendEnv -Message "Missing backend env file: $backendEnv"
+    Assert-Path -Path $nodeModules -Message "Missing frontend dependencies: $nodeModules"
 
-if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
-    throw "npm.cmd was not found in PATH."
+    if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
+        throw "npm.cmd was not found in PATH."
+    }
 }
 
 Write-Step "Closing existing services..."
-Stop-ManagedProcess -Name "backend"
-Stop-ManagedProcess -Name "frontend"
-Stop-ManagedProcess -Name "worker-video"
-Stop-ManagedProcess -Name "worker-content"
-Stop-PortOwners -Port 8001
-Stop-PortOwners -Port 5173
-Stop-BackendPythonProcesses
+foreach ($name in $serviceScripts.Keys) {
+    Stop-ManagedProcess -Name $name
+}
 
 Start-Sleep -Seconds 1
 
@@ -268,6 +245,12 @@ if ($StopOnly) {
     Write-Host ""
     Write-Step "Services stopped."
     return
+}
+
+foreach ($port in @(8001, 5173)) {
+    if (Test-TcpPort -Address "127.0.0.1" -Port $port) {
+        throw "Port $port is already in use. Free it before starting Project A."
+    }
 }
 
 if (-not (Test-TcpPort -Address "127.0.0.1" -Port 5432 -TimeoutMs 1000)) {
@@ -315,8 +298,8 @@ try {
     }
 
     Write-Step "Starting workers..."
-    Start-ServiceHost -Name "worker-video" -ScriptName "run_worker.ps1" -Queue "video"
-    Start-ServiceHost -Name "worker-content" -ScriptName "run_worker.ps1" -Queue "content"
+    Start-ServiceHost -Name "worker-video" -Queue "video"
+    Start-ServiceHost -Name "worker-content" -Queue "content"
 
     Push-Location -LiteralPath $backendDir
     try {
@@ -333,10 +316,10 @@ try {
     }
 
     Write-Step "Starting backend..."
-    Start-ServiceHost -Name "backend" -ScriptName "run_backend.ps1"
+    Start-ServiceHost -Name "backend"
 
     Write-Step "Starting frontend..."
-    Start-ServiceHost -Name "frontend" -ScriptName "run_frontend.ps1"
+    Start-ServiceHost -Name "frontend"
 
     if (-not (Wait-TcpPort -Address "127.0.0.1" -Port 8001 -TimeoutSeconds 30)) {
         throw "Backend failed to open 127.0.0.1:8001. Check logs\backend.err.log"
@@ -354,9 +337,8 @@ try {
     Write-Host "Logs:     $logDir"
 } catch {
     Write-Step "Startup failed. Cleaning up partial processes..."
-    Stop-ManagedProcess -Name "backend"
-    Stop-ManagedProcess -Name "frontend"
-    Stop-ManagedProcess -Name "worker-video"
-    Stop-ManagedProcess -Name "worker-content"
+    foreach ($name in $serviceScripts.Keys) {
+        try { Stop-ManagedProcess -Name $name } catch { Write-Step $_.Exception.Message }
+    }
     throw
 }
