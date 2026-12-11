@@ -6,13 +6,14 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import VideoStatus from '../components/VideoStatus';
 import { apiMessage, deleteTask, getTasks } from '../services/api';
 import type { TaskListItem } from '../types/task';
+import { lastPage, pageParams, readPage } from '../utils/pagination';
 import { shouldPollTaskList } from '../utils/taskPolling';
 import { formatCreatedAt, formatTaskDuration } from '../utils/taskTime';
 
 export default function TaskListPage() {
   const [list, setList] = useState<{ items: TaskListItem[]; total: number; page_size: number }>();
   const [params, setParams] = useSearchParams();
-  const page = Math.max(1, Math.min(1000000, Number.parseInt(params.get('page') ?? '1', 10) || 1));
+  const page = readPage(params.get('page'), 1000000);
   const [loadedPage, setLoadedPage] = useState<number>();
   const [refreshing, setRefreshing] = useState(false);
   const [reload, setReload] = useState(0);
@@ -23,26 +24,31 @@ export default function TaskListPage() {
   const [feedback, setFeedback] = useState('');
 
   useEffect(() => {
-    let current = true;
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
       try {
-        const data = await getTasks(page);
-        if (!current) return;
+        const data = await getTasks(page, controller.signal);
+        if (controller.signal.aborted) return;
+        const last = lastPage(data.total, data.page_size);
+        if (page > last) {
+          setParams(current => pageParams(current, last), { replace: true });
+          return;
+        }
         setList(data);
         setLoadedPage(page);
         setRefreshing(false);
         setError('');
         if (shouldPollTaskList(data.items)) timer = setTimeout(load, 3000);
       } catch (problem) {
-        if (!current) return;
+        if (controller.signal.aborted) return;
         setError(apiMessage(problem, '无法加载视频任务，请检查后端连接。'));
         setRefreshing(false);
       }
     }
     void load();
-    return () => { current = false; clearTimeout(timer); };
-  }, [page, reload]);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [page, reload, setParams]);
 
   async function confirmDelete() {
     if (!taskToDelete || deleting) return;
@@ -69,11 +75,11 @@ export default function TaskListPage() {
 
   function changePage(next: number) {
     setError('');
-    setParams(next === 1 ? {} : { page: String(next) });
+    setParams(current => pageParams(current, next));
   }
 
   const pending = refreshing || (loadedPage !== page && !error);
-  const pages = list ? Math.max(1, Math.ceil(list.total / list.page_size)) : 1;
+  const pages = list ? lastPage(list.total, list.page_size) : 1;
   return (
     <>
       <header className="page-heading">

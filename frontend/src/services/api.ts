@@ -81,9 +81,9 @@ export async function createTask(payload: TaskCreate) {
   return data;
 }
 
-export async function getTasks(page = 1) {
+export async function getTasks(page = 1, signal?: AbortSignal) {
   const { data } = await api.get<{items: TaskListItem[]; total: number; page_size: number}>('/video-tasks', {
-    params: { page, page_size: 20 },
+    params: { page, page_size: 20 }, signal,
   });
   return data;
 }

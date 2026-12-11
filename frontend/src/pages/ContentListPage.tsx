@@ -6,11 +6,12 @@ import StudioIcon from '../components/StudioIcon';
 import { apiMessage, apiStatus } from '../services/api';
 import { activeContent, type ContentRun } from '../types/content';
 import { contentApi as service } from '../services/contentApi';
+import { lastPage, pageParams, readPage } from '../utils/pagination';
 import { formatCreatedAt } from '../utils/taskTime';
 
 export default function ContentListPage() {
   const [params, setParams] = useSearchParams();
-  const page = Math.max(1, Math.min(1000000, Number.parseInt(params.get('page') ?? '1', 10) || 1));
+  const page = readPage(params.get('page'), 10000);
   const [loadedPage, setLoadedPage] = useState<number>();
   const [refreshing, setRefreshing] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -24,6 +25,11 @@ export default function ContentListPage() {
       try {
         const current = await service.list(page, controller.signal);
         if (controller.signal.aborted) return;
+        const last = lastPage(current.total, current.page_size);
+        if (page > last) {
+          setParams(params => pageParams(params, last), { replace: true });
+          return;
+        }
         setError('');
         setResult(current);
         setLoadedPage(page);
@@ -38,7 +44,7 @@ export default function ContentListPage() {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [page, refresh]);
+  }, [page, refresh, setParams]);
 
   function retryLoad() {
     setRefreshing(true);
@@ -48,11 +54,11 @@ export default function ContentListPage() {
 
   function changePage(next: number) {
     setError('');
-    setParams(next === 1 ? {} : { page: String(next) });
+    setParams(current => pageParams(current, next));
   }
 
   const pending = refreshing || (loadedPage !== page && !error);
-  const pages = result ? Math.max(1, Math.ceil(result.total / result.page_size)) : 1;
+  const pages = result ? lastPage(result.total, result.page_size) : 1;
   return (
     <>
       <header className="page-heading">
