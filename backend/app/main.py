@@ -1,8 +1,9 @@
 import asyncio
 from contextlib import suppress
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 
 from app.api.auth import router as auth_router
 from app.config import settings
@@ -18,6 +19,7 @@ from app.api.tasks import router as tasks_router
 from app.api.clips import router as clips_router
 from app.api.export import router as export_router
 from app.services.upload_cleanup import clean_uploads_loop
+from app.workers.celery_app import celery_app
 from app.workers.dispatcher import dispatch_loop
 
 app = FastAPI(
@@ -71,3 +73,28 @@ async def health():
         "content_provider": "mock" if settings.content_mock else settings.active_text_provider,
         "speech_provider": settings.speech_provider,
     }
+
+
+async def check_database():
+    async with engine.connect() as connection:
+        await connection.execute(text("SELECT 1"))
+
+
+def check_broker():
+    with celery_app.connection_for_write() as connection:
+        connection.ensure_connection(max_retries=0)
+
+
+@app.get("/api/v1/ready", responses={503: {"description": "Database or queue unavailable"}})
+async def readiness(response: Response):
+    checks = await asyncio.gather(
+        asyncio.wait_for(check_database(), timeout=3),
+        asyncio.wait_for(asyncio.to_thread(check_broker), timeout=3),
+        return_exceptions=True,
+    )
+    dependencies = {name: "unavailable" if isinstance(result, BaseException) else "ok"
+                    for name, result in zip(("database", "broker"), checks, strict=True)}
+    if "unavailable" in dependencies.values():
+        response.status_code = 503
+        return {"status": "unavailable", "dependencies": dependencies}
+    return {"status": "ok", "dependencies": dependencies}

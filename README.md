@@ -137,6 +137,8 @@ npm run dev
 
 API 和 Worker 应连接同一个 PostgreSQL 和 Redis。跨主机部署时，在相同路径挂载持久化存储，以便读取上传音频、关键帧和配图暂存文件。真实模型可能产生供应商费用。 [配置示例](backend/.env.example)
 
+`GET /api/v1/health` 检查 API 进程是否响应。`GET /api/v1/ready` 检查数据库和 Redis 队列连接，任一连接失败时返回 HTTP 503。
+
 **接入阿里云百炼。** 在 `backend/.env` 设置 `TEXT_PROVIDER=qwen` 并填写 `DASHSCOPE_API_KEY`。默认使用北京地域的 OpenAI 兼容地址和 `qwen-plus`，可通过 `DASHSCOPE_BASE_URL` 和 `DASHSCOPE_MODEL` 调整。千问用于选题、写稿、提取配图描述和视频文本分析。生图与语音识别由各自的供应商配置决定。 [阿里云百炼接入说明](https://help.aliyun.com/zh/model-studio/model-calling-in-sub-workspace)
 
 </details>
