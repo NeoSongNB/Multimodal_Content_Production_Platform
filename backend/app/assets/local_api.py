@@ -74,10 +74,14 @@ async def read(key: str, expires: int, signature: str, request: Request, filenam
     headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     if filename:
         headers["Content-Disposition"] = content_disposition(filename)
+    if request.method == "HEAD":
+        headers["Content-Length"] = str(size)
+        return Response(headers=headers, media_type=mime)
+
     start, end = 0, size - 1
     status = 200
     if requested := request.headers.get("range"):
-        match = re.fullmatch(r"bytes=(\d{0,20})-(\d{0,20})", requested)
+        match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", requested, flags=re.IGNORECASE)
         if not match or not any(match.groups()):
             return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
         a, b = match.groups()
@@ -91,8 +95,6 @@ async def read(key: str, expires: int, signature: str, request: Request, filenam
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     length = end - start + 1
     headers["Content-Length"] = str(length)
-    if request.method == "HEAD":
-        return Response(status_code=status, headers=headers, media_type=mime)
 
     def chunks():
         with path.open("rb") as stream:

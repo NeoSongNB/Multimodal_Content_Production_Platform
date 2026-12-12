@@ -153,6 +153,14 @@ async def test_video_archive_is_private_immutable_and_idempotent(env, task_statu
     preview = (await client.get(f"/api/v1/assets/{aid}/preview", headers=owner)).json()
     partial = await client.get(preview["url"], headers={"Range": "bytes=0-7"})
     assert partial.status_code == 206 and partial.content == MP4[:8]
+    suffix = await client.get(preview["url"], headers={"Range": "Bytes=-4"})
+    assert suffix.status_code == 206 and suffix.content == MP4[-4:]
+    assert suffix.headers["content-range"] == f"bytes {len(MP4) - 4}-{len(MP4) - 1}/{len(MP4)}"
+    invalid = await client.get(preview["url"], headers={"Range": f"bytes={len(MP4)}-"})
+    assert invalid.status_code == 416 and invalid.headers["content-range"] == f"bytes */{len(MP4)}"
+    metadata = await client.head(preview["url"], headers={"Range": "bytes=0-7"})
+    assert metadata.status_code == 200 and metadata.content == b""
+    assert metadata.headers["content-length"] == str(len(MP4)) and "content-range" not in metadata.headers
     download = (await client.get(f"/api/v1/assets/{aid}/download", headers=owner)).json()
     read = await client.get(download["url"])
     assert read.content == MP4 and read.headers["content-disposition"].startswith("attachment;")
