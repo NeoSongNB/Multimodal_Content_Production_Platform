@@ -4,10 +4,10 @@ import { EmptyState, ErrorState, LoadingSkeleton } from '../components/AsyncStat
 import StudioIcon from '../components/StudioIcon';
 import ConfirmDialog from '../components/ConfirmDialog';
 import VideoStatus from '../components/VideoStatus';
-import { apiMessage, deleteTask, getTasks } from '../services/api';
+import { apiMessage, apiStatus, deleteTask, getTasks } from '../services/api';
 import type { TaskListItem } from '../types/task';
 import { lastPage, pageParams, readPage } from '../utils/pagination';
-import { shouldPollTaskList } from '../utils/taskPolling';
+import { LIST_POLL_INTERVAL_MS, listPollRetryDelay, shouldPollTaskList } from '../utils/taskPolling';
 import { formatCreatedAt, formatTaskDuration } from '../utils/taskTime';
 
 export default function TaskListPage() {
@@ -26,6 +26,8 @@ export default function TaskListPage() {
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let polling = false;
+    let delay = LIST_POLL_INTERVAL_MS;
     async function load() {
       try {
         const data = await getTasks(page, controller.signal);
@@ -39,11 +41,18 @@ export default function TaskListPage() {
         setLoadedPage(page);
         setRefreshing(false);
         setError('');
-        if (shouldPollTaskList(data.items)) timer = setTimeout(load, 3000);
+        polling = shouldPollTaskList(data.items);
+        delay = LIST_POLL_INTERVAL_MS;
+        if (polling) timer = setTimeout(load, delay);
       } catch (problem) {
         if (controller.signal.aborted) return;
         setError(apiMessage(problem, '无法加载视频任务，请检查后端连接。'));
         setRefreshing(false);
+        const retryDelay = listPollRetryDelay(apiStatus(problem), delay);
+        if (polling && retryDelay !== undefined) {
+          delay = retryDelay;
+          timer = setTimeout(load, delay);
+        }
       }
     }
     void load();

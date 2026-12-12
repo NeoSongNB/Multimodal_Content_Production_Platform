@@ -7,6 +7,7 @@ import { apiMessage, apiStatus } from '../services/api';
 import { activeContent, type ContentRun } from '../types/content';
 import { contentApi as service } from '../services/contentApi';
 import { lastPage, pageParams, readPage } from '../utils/pagination';
+import { LIST_POLL_INTERVAL_MS, listPollRetryDelay } from '../utils/taskPolling';
 import { formatCreatedAt } from '../utils/taskTime';
 
 export default function ContentListPage() {
@@ -21,6 +22,8 @@ export default function ContentListPage() {
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let polling = false;
+    let delay = LIST_POLL_INTERVAL_MS;
     async function load() {
       try {
         const current = await service.list(page, controller.signal);
@@ -34,12 +37,19 @@ export default function ContentListPage() {
         setResult(current);
         setLoadedPage(page);
         setRefreshing(false);
-        if (current.items.some(run => activeContent.has(run.status))) timer = setTimeout(load, 3000);
+        polling = current.items.some(run => activeContent.has(run.status));
+        delay = LIST_POLL_INTERVAL_MS;
+        if (polling) timer = setTimeout(load, delay);
       } catch (problem) {
         if (controller.signal.aborted) return;
         setRefreshing(false);
-        const missing = apiStatus(problem) === 404;
-        setError(missing ? '图文服务尚未开放。' : apiMessage(problem, '无法加载图文工作流。'));
+        const status = apiStatus(problem);
+        setError(status === 404 ? '图文服务尚未开放。' : apiMessage(problem, '无法加载图文工作流。'));
+        const retryDelay = listPollRetryDelay(status, delay);
+        if (polling && retryDelay !== undefined) {
+          delay = retryDelay;
+          timer = setTimeout(load, delay);
+        }
       }
     }
     void load();
