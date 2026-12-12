@@ -114,7 +114,10 @@ class AssetService:
             return None
         query = (
             select(Task).join(Clip, Clip.task_id == Task.id)
-            .where(Clip.id == clip_id, Task.owner_id == self.owner, Task.deleted_at.is_(None), Task.status == "completed")
+            .where(
+                Clip.id == clip_id, Task.owner_id == self.owner, Task.deleted_at.is_(None),
+                Task.status.in_(("completed", "done")),
+            )
         )
         if lock:
             query = query.with_for_update()
