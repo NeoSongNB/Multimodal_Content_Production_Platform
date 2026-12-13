@@ -82,17 +82,19 @@ async def read(key: str, expires: int, signature: str, request: Request, filenam
 
     start, end = 0, size - 1
     status = 200
-    if requested := request.headers.get("range"):
+    requested = request.headers.get("range")
+    # This adapter has no representation validator to satisfy If-Range.
+    if requested and "if-range" not in request.headers:
         match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", requested, flags=re.IGNORECASE)
         if not match or not any(match.groups()):
-            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
         a, b = match.groups()
         if a:
             start, end = int(a), min(int(b), end) if b else end
         else:
             start = max(0, size - int(b))
         if start > end:
-            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
         status = 206
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     length = end - start + 1

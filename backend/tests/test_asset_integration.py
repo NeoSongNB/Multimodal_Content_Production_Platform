@@ -158,6 +158,12 @@ async def test_video_archive_is_private_immutable_and_idempotent(env, task_statu
     assert suffix.headers["content-range"] == f"bytes {len(MP4) - 4}-{len(MP4) - 1}/{len(MP4)}"
     invalid = await client.get(preview["url"], headers={"Range": f"bytes={len(MP4)}-"})
     assert invalid.status_code == 416 and invalid.headers["content-range"] == f"bytes */{len(MP4)}"
+    assert invalid.headers["cache-control"] == "private, no-store"
+    malformed = await client.get(preview["url"], headers={"Range": "bytes=-"})
+    assert malformed.status_code == 416 and malformed.headers["cache-control"] == "private, no-store"
+    resumed = await client.get(preview["url"], headers={"Range": "bytes=4-", "If-Range": '"stale"'})
+    assert resumed.status_code == 200 and resumed.content == MP4
+    assert "content-range" not in resumed.headers
     metadata = await client.head(preview["url"], headers={"Range": "bytes=0-7"})
     assert metadata.status_code == 200 and metadata.content == b""
     assert metadata.headers["content-length"] == str(len(MP4)) and "content-range" not in metadata.headers
