@@ -32,6 +32,10 @@ export default function FileUploader({ disabled, onUploadStart, onProgress, onUp
 
   function choose(next: File | undefined) {
     if (disabled || !next) return;
+    if (next.size === 0) {
+      onUploadError('视频文件为空，请重新选择');
+      return;
+    }
     if (!next.type.startsWith('video/') && !/\.(mkv|flv|avi|wmv|mov|mp4|ts|m4v)$/i.test(next.name)) {
       onUploadError('请选择 MP4、MOV、MKV 等视频文件。');
       return;

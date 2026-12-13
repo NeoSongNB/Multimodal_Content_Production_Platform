@@ -24,6 +24,9 @@ function normalizeBaseName(name: string): string {
 export function evaluateVideoSelection(
   input: VideoSelectionInput,
 ): VideoSelectionResult {
+  if (input.sizeBytes === 0) {
+    return { isVideoLike: false, isLikelyMatch: false, warning: '视频文件为空，请重新选择' };
+  }
   const isVideoLike =
     input.mimeType.startsWith('video/') || VIDEO_FILE_PATTERN.test(input.fileName);
 

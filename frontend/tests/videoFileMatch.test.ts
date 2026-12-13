@@ -38,3 +38,17 @@ test('文件名差异明显时给出警告', () => {
   assert.equal(result.isLikelyMatch, false);
   assert.match(result.warning ?? '', /可能不是本任务的原视频/);
 });
+
+test('空视频无法继续导出', () => {
+  const result = evaluateVideoSelection({
+    taskFilename: '原视频.mp4',
+    fileName: '原视频.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: 0,
+  });
+  assert.deepEqual(result, {
+    isVideoLike: false,
+    isLikelyMatch: false,
+    warning: '视频文件为空，请重新选择',
+  });
+});
