@@ -52,6 +52,8 @@ async def upload(key: str, expires: int, signature: str, request: Request):
                 if total > limit:
                     raise HTTPException(413, "文件超出大小限制")
                 await asyncio.to_thread(stream.write, chunk)
+            if total == 0:
+                raise HTTPException(422, "不能上传空文件")
             stream.close()
             store.verify("PUT", key, expires, signature)
             await asyncio.to_thread(store.publish_file, temp, key)

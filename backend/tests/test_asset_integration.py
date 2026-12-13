@@ -191,7 +191,10 @@ async def test_asset_validation_compensation_and_management(env, monkeypatch):
     assert (await finish(client, owner, invalid)).status_code == 409
 
     signed = (await start_upload(client, owner, png_payload(folder_id=folder))).json()
+    assert (await put(client, signed, b"")).status_code == 422
+    assert (await finish(client, owner, signed)).status_code == 409
     assert (await put(client, signed, PNG)).status_code == 204
+    assert (await put(client, signed, b"")).status_code == 422
     register = service.AssetService.register
     def fail_first(self, **data):
         monkeypatch.setattr(service.AssetService, "register", register)
