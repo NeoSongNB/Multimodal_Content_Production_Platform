@@ -30,6 +30,14 @@ test('非法字符会被替换成安全文件名', () => {
   assert.equal(specs[0].outputName, '02_A_B_C_D_.mp4');
 });
 
+test('片段文件名去掉控制字符并保留截断处的完整 Unicode 字符', () => {
+  const prefix = '字'.repeat(48) + '_';
+  const [clip] = buildLocalClipSpecs([
+    { clip_index: 2, title: '字'.repeat(48) + '\n🎥后续', start_time: 10, end_time: 20 },
+  ]);
+  assert.equal(clip.outputName, '02_' + prefix + '🎥.mp4');
+});
+
 test('零时长片段会被过滤', () => {
   const specs = buildLocalClipSpecs([
     { clip_index: 3, title: '空片段', start_time: 10, end_time: 10 },

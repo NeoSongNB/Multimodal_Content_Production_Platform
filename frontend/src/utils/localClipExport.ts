@@ -61,6 +61,8 @@ export function summarizeLocalClipExport(result: {
 }
 
 function sanitizeClipTitle(title: string): string {
-  const cleaned = title.replace(/[/\\:*?"<>|]/g, '_').trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 50) : '未命名片段';
+  const cleaned = Array.from(title, (character) =>
+    character.charCodeAt(0) < 32 || '/\\:*?"<>|'.includes(character) ? '_' : character,
+  ).join('').trim();
+  return Array.from(cleaned).slice(0, 50).join('') || '未命名片段';
 }
