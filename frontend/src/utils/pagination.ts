@@ -1,5 +1,6 @@
 export function readPage(value: string | null, limit: number): number {
-  return Math.max(1, Math.min(limit, Number.parseInt(value ?? '1', 10) || 1));
+  if (!value || /[^0-9]/.test(value)) return 1;
+  return Math.max(1, Math.min(limit, Number(value)));
 }
 
 export function lastPage(total: number, pageSize: number): number {
